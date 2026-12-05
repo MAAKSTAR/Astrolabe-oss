@@ -185,32 +185,56 @@ export function computeFallbackCompletionTps(params: {
   return Math.round((tokenCount / elapsedSec) * 10) / 10;
 }
 
-const OPEN_THINKING_RE = /^(?:<(?:thought|think|reasoning|reason)>|<\|?thought\|?>|<channel\|thought>)/i;
-const CLOSE_THINKING_RE = /^(?:<\/(?:thought|think|reasoning|reason|channel)>|<\|end_of_thought\|>|<\|channel\|>)/i;
+const OPEN_THINKING_RE =
+  /^(?:<\|?(?:thought|think|reasoning|reason|thinking)(?:\s*\|?>|[ \t]+|\r?\n)|<\|?(?:start_of_thought|begin_of_thought|start_thinking)\|?>|<\|?channel\|?>(?:thought|analysis|thinking)(?:\|?>|[ \t]*\r?\n?)?|<channel\|thought>[ \t]*\r?\n?)/i;
+const CLOSE_THINKING_RE =
+  /^(?:<\/(?:thought|think|reasoning|reason|thinking|channel)\s*\|?>|<\|?\/(?:thought|think|reasoning|reason|thinking|channel)\|?>|<\|?(?:end_of_thought|end_thinking|end)\|?>|<\|?channel\|?>|<channel\|>|<\|?channel>(?:final|model)(?:<\|message\|>)?)/i;
 const TOOL_INVOCATION_RE = /^(?:<call:|<\|call|<function_call|<tool_call|<tool_name)/i;
 
 const STREAM_ROUTER_TAG_PREFIXES = [
   '<thought>',
+  '<thought ',
+  '<thought\n',
   '</thought>',
   '<think>',
+  '<think ',
+  '<think\n',
   '</think>',
+  '<thinking>',
+  '</thinking>',
   '<reasoning>',
   '</reasoning>',
   '<reason>',
   '</reason>',
   '<|thought|>',
   '<|thought>',
+  '<|thought ',
+  '<|think|>',
+  '<|think>',
   '<|end_of_thought|>',
+  '<|start_of_thought|>',
+  '<|begin_of_thought|>',
+  '<end_of_thought>',
+  '<start_of_thought>',
+  '<|end_thinking|>',
+  '<|start_thinking|>',
+  '<|channel>thought',
+  '<|channel>analysis',
+  '<|channel>thinking',
+  '<|channel>final',
+  '<|channel>model',
   '<channel|thought>',
+  '<channel|>',
   '</channel>',
   '<|channel|>',
+  '<|end|>',
   '<call:',
   '<|call',
   '<function_call',
   '<tool_call',
   '<tool_name',
 ];
-const MAX_ROUTER_TAG_LEN = 18;
+const MAX_ROUTER_TAG_LEN = 24;
 
 export interface RoutedStreamText {
   reasoning: string;
@@ -269,6 +293,13 @@ export class ThoughtAnswerStreamRouter {
           i += closeMatch[0].length;
           continue;
         }
+        const toolMatch = rest.match(TOOL_INVOCATION_RE);
+        if (toolMatch) {
+          this.inThinking = false;
+          this.suppressingToolMarkup = true;
+          i += toolMatch[0].length;
+          continue;
+        }
         if (rest.length < MAX_ROUTER_TAG_LEN && this.isTagPrefix(rest)) {
           this.pending = rest;
           break;
@@ -280,6 +311,11 @@ export class ThoughtAnswerStreamRouter {
         if (openMatch) {
           this.inThinking = true;
           i += openMatch[0].length;
+          continue;
+        }
+        const strayCloseMatch = rest.match(CLOSE_THINKING_RE);
+        if (strayCloseMatch) {
+          i += strayCloseMatch[0].length;
           continue;
         }
         const toolMatch = rest.match(TOOL_INVOCATION_RE);
@@ -312,9 +348,12 @@ export class ThoughtAnswerStreamRouter {
     const tail = this.pending;
     this.pending = '';
     if (this.inThinking) {
+      if (tail.length >= 3 && this.isTagPrefix(tail)) {
+        return { reasoning: '', answer: '' };
+      }
       return { reasoning: tail, answer: '' };
     }
-    if (this.suppressingToolMarkup) {
+    if (this.suppressingToolMarkup || (tail.length >= 3 && this.isTagPrefix(tail))) {
       return { reasoning: '', answer: '' };
     }
     return {

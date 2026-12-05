@@ -13,6 +13,11 @@ import { buildOpenAiPayload } from './modelMapper';
 import { getModelPreference } from './ModelPreferencesStore';
 import { RuntimeManagerService } from './RuntimeManagerService';
 import {
+  adaptPromptForNativeReasoning,
+  extractThoughtAndCleanText,
+  stripThoughtWrapperTags,
+} from './thoughtMarkup';
+import {
   computeFallbackCompletionTps,
   extractTimingMetrics,
   mergeUsageAndTimings,
@@ -51,6 +56,7 @@ export interface FunctionCall {
 
 export interface Part {
   text?: string;
+  thought?: boolean;
   functionCall?: FunctionCall;
 }
 
@@ -642,6 +648,9 @@ MANDATORY RULES:
 1. NEVER just say "I will list the files" or "Let me search" in plain text without writing the corresponding <call:toolName(...)> tag!
 2. Whenever exploration or modification is required, emit the <call:...> tag immediately.
 <|SYSTEM_BOUNDARY_END|>`;
+      }
+      if (preflightReasoningCaps.supported && effectiveReasoningMode !== 'off') {
+        systemInstruction = adaptPromptForNativeReasoning(systemInstruction);
       }
       if (options?.planLevel === 'strict') {
         systemInstruction += '\n\n[PLANNING POLICY: STRICT]\nCall `submitPlan(title="...", plan="...")` for user approval before modifying workspace files.';
@@ -1284,7 +1293,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 let out = '';
                 for await (const c of sumStream) {
                   for (const part of c.candidates?.[0]?.content?.parts || []) {
-                    if (part.text) out += part.text;
+                    if (part.text && !part.thought) out += part.text;
                   }
                 }
                 return out;
@@ -1299,7 +1308,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               let out = '';
               for await (const c of sumStream) {
                 for (const part of c.candidates?.[0]?.content?.parts || []) {
-                  if (part.text) out += part.text;
+                  if (part.text && !part.thought) out += part.text;
                 }
               }
               return out;
@@ -1472,6 +1481,19 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           const candidate = chunk.candidates?.[0];
           if (candidate?.content?.parts) {
             for (const part of candidate.content.parts) {
+              if (part.thought) {
+                if (part.text) {
+                  if (!genStartTime) {
+                    genStartTime = Date.now();
+                  }
+                  totalGeneratedTokens += Math.max(1, Math.round(part.text.length / 3.8));
+                  const cleanThought = stripThoughtWrapperTags(part.text);
+                  if (cleanThought) {
+                    this.onUpdate({ type: 'reasoning', text: cleanThought });
+                  }
+                }
+                continue;
+              }
               modelParts.push(part);
               if (part.text) {
                 if (!genStartTime && part.text) {
@@ -2565,18 +2587,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
 
           let answerText = sanitized.cleanText;
           if (!answerText) {
-            // Never leak raw internal scratchpad as "Thinking summary:" into chat!
+            // Never leak raw internal scratchpad into the visible chat answer.
             if (totalToolsExecuted > 0) {
               answerText = `I have completed the operations. You can review the execution details in the step summary above.`;
             } else if (sanitized.thought) {
-              // Extract meaningful conclusion if any, stripping meta monologue keywords
-              answerText = sanitized.thought
-                .replace(/^(?:Let's think|Let me think|Thinking process|I need to|Let me search|Searching\.\.\.)[\s\S]*?\n\n/i, '')
-                .replace(/Searching\.\.\./g, '')
-                .trim();
-              if (!answerText || answerText.length < 5) {
-                answerText = 'Here is the requested information based on my research.';
-              }
+              answerText = 'I finished thinking through the request above, but did not produce a final response. Please retry or clarify if needed.';
             } else {
               answerText = 'Response delivered.';
             }
@@ -2836,7 +2851,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             const candidate = chunk.candidates?.[0];
             if (candidate?.content?.parts) {
               for (const part of candidate.content.parts) {
-                if (part.text) { rawSummaryText += part.text; }
+                if (part.text && !part.thought) { rawSummaryText += part.text; }
               }
             }
           }
@@ -3065,7 +3080,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         }
       } else if (m.role === 'model') {
         const funcCalls = m.parts.filter((p: any) => p.functionCall);
-        const textParts = m.parts.filter((p: any) => p.text).map((p: any) => p.text).join('\n');
+        const rawJoinedText = m.parts
+          .filter((p: any) => p.text && !p.thought)
+          .map((p: any) => p.text)
+          .join('');
+        const textParts = extractThoughtAndCleanText(rawJoinedText).cleanText;
         
         const aiMsg: any = { role: 'assistant' };
         if (textParts) { aiMsg.content = textParts; }
@@ -3119,7 +3138,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 1600) {
           msg.content = `${msg.content.slice(0, 900)}\n... [Trimmed ${msg.content.length - 1200} chars from ${msg.name || 'tool'} at 85% budget] ...\n${msg.content.slice(-300)}`;
         } else if (msg.role === 'assistant' && typeof msg.content === 'string') {
-          msg.content = msg.content.replace(/<\|?thought\|?>[\s\S]*?(?:<\/thought>|<\|?channel\|?>|$)/gi, '').trim();
+          msg.content = extractThoughtAndCleanText(msg.content).cleanText;
           if (msg.content.length > 900) {
             msg.content = `${msg.content.slice(0, 650)}... [Earlier reasoning trimmed]`;
           }
@@ -3454,7 +3473,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               }
 
               if (rawReasoning) {
-                formattedChunk.candidates[0].content.parts.push({ text: `<thought>${rawReasoning}</thought>` });
+                formattedChunk.candidates[0].content.parts.push({ text: rawReasoning, thought: true });
               }
 
               if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
@@ -3760,46 +3779,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
    * Cleans raw model output to prevent thought token leaks, simulated turns, and raw tool artifacts.
    */
   private sanitizeModelOutput(rawText: string): { cleanText: string; thought: string } {
-    let text = rawText || '';
-    let thought = '';
+    const extracted = extractThoughtAndCleanText(rawText);
+    let text = extracted.cleanText;
+    const thought = extracted.thought;
 
-    // 1. Extract thought / reasoning blocks across all SLM / LLM formats:
-    const thoughtPatterns = [
-      /<\|?thought[^>]*>([\s\S]*?)(?:<\/thought>|<\|?channel\|?>|<\|?end_of_thought\|?>|$)/gi,
-      /<\|?think[^>]*>([\s\S]*?)(?:<\/think>|<\|?end_of_thought\|?>|$)/gi,
-      /<channel\|thought>([\s\S]*?)<\/channel>/gi
-    ];
-
-    for (const pattern of thoughtPatterns) {
-      let match;
-      while ((match = pattern.exec(text)) !== null) {
-        if (match[1]) {
-          thought = (thought ? thought + '\n' : '') + match[1].trim();
-        }
-      }
-      text = text.replace(pattern, '').trim();
-    }
-
-    // 2. Strip any leftover/broken thought/channel tags, token delimiters and attributes
-    text = text.replace(/<\|?thought[^>]*>/gi, '')
-               .replace(/<\/thought>/gi, '')
-               .replace(/<\|?think[^>]*>/gi, '')
-               .replace(/<\/think>/gi, '')
-               .replace(/<\|?channel[^>]*>/gi, '')
-               .replace(/<\/channel>/gi, '')
-               .replace(/<\|?end_of_thought\|?>/gi, '')
-               .replace(/<\|?start_of_thought\|?>/gi, '')
-               .replace(/<end_of_turn>/gi, '')
-               .replace(/<\|end_of_turn\|>/gi, '')
-               .replace(/<start_of_turn>/gi, '')
-               .replace(/<\|start_of_turn\|>/gi, '')
-               .replace(/<\|im_end\|>/gi, '')
-               .replace(/<\|im_start\|>/gi, '')
-               .replace(/<\|eot_id\|>/gi, '')
-               .replace(/<\|turn_end\|>/gi, '')
-               .trim();
-
-    // 3. Cut off hallucinated multi-turn simulator artifacts
+    // Cut off hallucinated multi-turn simulator artifacts
     const turnSplitters = [
       '<|user|>',
       '<|USER_PROMPT_START|>',

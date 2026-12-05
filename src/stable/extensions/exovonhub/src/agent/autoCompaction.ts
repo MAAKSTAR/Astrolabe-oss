@@ -1,4 +1,5 @@
 import { buildCompactionPrompts, stripMediaPayloadsForCompaction } from './ContextCompactionService';
+import { extractThoughtAndCleanText } from './thoughtMarkup';
 
 export const AUTO_COMPACTION_THRESHOLD = 0.85;
 
@@ -208,7 +209,7 @@ function isToolResponseMessage(msg: any): boolean {
 }
 
 function stripThoughtBlocks(text: string): string {
-  return text.replace(/<\|?thought\|?>[\s\S]*?(?:<\/thought>|<\|?channel\|?>|$)/gi, '').trim();
+  return extractThoughtAndCleanText(text).cleanText;
 }
 
 export function serializeCanonicalMessagesForSummary(messages: any[], maxChars: number): string {
@@ -221,6 +222,9 @@ export function serializeCanonicalMessagesForSummary(messages: any[], maxChars: 
     const segments: string[] = [];
 
     for (const part of parts) {
+      if (part?.thought) {
+        continue;
+      }
       if (typeof part?.text === 'string' && part.text.trim()) {
         const clean = stripMediaPayloadsForCompaction(
           role === 'ASSISTANT' ? stripThoughtBlocks(part.text) : part.text,

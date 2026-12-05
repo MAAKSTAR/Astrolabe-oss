@@ -659,6 +659,7 @@ export default function SettingsApp() {
   // System & Engine States
   const [isCheckingUpdates, setIsCheckingUpdates] = useState<boolean>(false);
   const [systemUpdateInfo, setSystemUpdateInfo] = useState<any>(null);
+  const [systemUpdateProgress, setSystemUpdateProgress] = useState<any>(null);
   const [daemonHealth, setDaemonHealth] = useState<any>(null);
   const [activeActionMenuId, setActiveActionMenuId] = useState<string | null>(null);
 
@@ -1088,6 +1089,8 @@ export default function SettingsApp() {
       } else if (event.data.type === 'systemUpdateStatus') {
         setIsCheckingUpdates(false);
         setSystemUpdateInfo(event.data);
+      } else if (event.data.type === 'systemUpdateProgress') {
+        setSystemUpdateProgress(event.data);
       }
     };
     window.addEventListener('message', handleEvents);
@@ -2433,6 +2436,7 @@ export default function SettingsApp() {
             useHfMirror={useHfMirror}
             setUseHfMirror={setUseHfMirror}
             systemUpdateInfo={systemUpdateInfo}
+            systemUpdateProgress={systemUpdateProgress}
             isCheckingUpdates={isCheckingUpdates}
             setIsCheckingUpdates={setIsCheckingUpdates}
           />

@@ -14,6 +14,7 @@ export interface SystemEngineViewProps {
   useHfMirror: boolean;
   setUseHfMirror: (mirror: boolean) => void;
   systemUpdateInfo: any;
+  systemUpdateProgress?: any;
   isCheckingUpdates: boolean;
   setIsCheckingUpdates: (checking: boolean) => void;
 }
@@ -30,10 +31,12 @@ export function SystemEngineView({
   useHfMirror,
   setUseHfMirror,
   systemUpdateInfo,
+  systemUpdateProgress,
   isCheckingUpdates,
   setIsCheckingUpdates,
 }: SystemEngineViewProps) {
   const [showHfToken, setShowHfToken] = useState(false);
+  const isInstallingUpdate = Boolean(systemUpdateProgress?.active);
 
   // Compute memory values
   const memoryGb = daemonHealth?.hardware?.memory_gb || 0;
@@ -309,7 +312,7 @@ export function SystemEngineView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={isCheckingUpdates}
+              disabled={isCheckingUpdates || isInstallingUpdate}
               onClick={() => {
                 setIsCheckingUpdates(true);
                 vscodeApi?.postMessage({ command: 'checkSystemUpdates' });
@@ -333,33 +336,72 @@ export function SystemEngineView({
           </div>
         </div>
 
-        {systemUpdateInfo && (
+        {(systemUpdateInfo || systemUpdateProgress) && (
           <div
-            className={`mt-4 p-3.5 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
-              systemUpdateInfo.hasUpdate
+            className={`mt-4 p-3.5 rounded-xl text-xs flex flex-col gap-3 border ${
+              systemUpdateInfo?.hasUpdate || systemUpdateProgress?.active
                 ? 'bg-zinc-800/80 border-white/10 text-zinc-200'
-                : 'bg-zinc-900/50 border-white/5 text-zinc-400'
+                : systemUpdateProgress?.stage === 'error'
+                  ? 'bg-rose-950/30 border-rose-500/20 text-rose-200'
+                  : 'bg-zinc-900/50 border-white/5 text-zinc-400'
             }`}
           >
-            <div className="flex items-center gap-2.5 font-mono">
-              <svg className="w-4 h-4 shrink-0 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-              <span>{systemUpdateInfo.message || 'Runtime components are up to date.'}</span>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 font-mono">
+                {systemUpdateProgress?.active ? (
+                  <span className="animate-spin w-3.5 h-3.5 shrink-0 border-2 border-t-white border-zinc-600 rounded-full" />
+                ) : (
+                  <svg className="w-4 h-4 shrink-0 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+                  </svg>
+                )}
+                <span>
+                  {systemUpdateProgress?.active || systemUpdateProgress?.stage === 'completed' || systemUpdateProgress?.stage === 'error'
+                    ? systemUpdateProgress.message
+                    : systemUpdateInfo?.message || 'Runtime components are up to date.'}
+                </span>
+              </div>
+              {systemUpdateProgress?.stage === 'completed' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    vscodeApi?.postMessage({ command: 'restartAstrolabeApp' });
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-950 bg-emerald-400 hover:bg-emerald-300 transition-colors shadow-sm shrink-0 cursor-pointer"
+                >
+                  Restart Astrolabe
+                </button>
+              ) : systemUpdateInfo?.hasUpdate && systemUpdateInfo?.downloadUrl ? (
+                <button
+                  type="button"
+                  disabled={isInstallingUpdate}
+                  onClick={() => {
+                    vscodeApi?.postMessage({
+                      command: 'installSystemUpdate',
+                      downloadUrl: systemUpdateInfo.downloadUrl,
+                      assetSize: systemUpdateInfo.assetSize,
+                      latestVersion: systemUpdateInfo.latestVersion,
+                    });
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-950 bg-white hover:bg-zinc-200 transition-colors shadow-sm shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {isInstallingUpdate ? 'Updating...' : `Update to ${systemUpdateInfo.latestVersion}`}
+                </button>
+              ) : null}
             </div>
-            {systemUpdateInfo.hasUpdate && systemUpdateInfo.downloadUrl && (
-              <button
-                type="button"
-                onClick={() => {
-                  vscodeApi?.postMessage({
-                    command: 'installSystemUpdate',
-                    downloadUrl: systemUpdateInfo.downloadUrl,
-                  });
-                }}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-950 bg-white hover:bg-zinc-200 transition-colors shadow-sm shrink-0 cursor-pointer"
-              >
-                Update to {systemUpdateInfo.latestVersion}
-              </button>
+            {(systemUpdateProgress?.active || systemUpdateProgress?.stage === 'completed') && (
+              <div className="space-y-1.5">
+                <div className="w-full h-1.5 rounded-full bg-zinc-900 overflow-hidden border border-white/5">
+                  <div
+                    className="h-full bg-gradient-to-r from-indigo-400 via-sky-400 to-emerald-400 transition-all duration-150"
+                    style={{ width: `${Math.max(2, Math.min(100, Number(systemUpdateProgress.percent || 0)))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                  <span className="capitalize">{systemUpdateProgress.stage}</span>
+                  <span>{Math.round(Number(systemUpdateProgress.percent || 0))}%</span>
+                </div>
+              </div>
             )}
           </div>
         )}

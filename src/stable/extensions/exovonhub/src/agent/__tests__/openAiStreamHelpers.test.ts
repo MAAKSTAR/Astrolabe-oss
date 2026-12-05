@@ -7,6 +7,11 @@ import {
   ThoughtAnswerStreamRouter,
   ToolCallAccumulator,
 } from '../openAiStreamHelpers';
+import {
+  adaptPromptForNativeReasoning,
+  extractThoughtAndCleanText,
+  stripThoughtWrapperTags,
+} from '../thoughtMarkup';
 
 describe('ToolCallAccumulator', () => {
   it('accumulates interleaved parallel tool calls keyed by tc.index without clobbering arguments', () => {
@@ -176,6 +181,58 @@ describe('ThoughtAnswerStreamRouter', () => {
     expect(router.push('ght|>Plan<|end_of_')).toEqual({ reasoning: 'Plan', answer: '' });
     expect(router.push('thought|>  Hi!')).toEqual({ reasoning: '', answer: 'Hi!' });
     expect(router.flush()).toEqual({ reasoning: '', answer: '' });
+  });
+
+  it('routes Gemma 4 <|channel>thought...<channel|> and malformed <thought without > out of answer', () => {
+    const gemma = new ThoughtAnswerStreamRouter();
+    const g1 = gemma.push('<|chan');
+    const g2 = gemma.push('nel>thought\nLet me plan.<chan');
+    const g3 = gemma.push('nel|>  Final SVG ready.');
+    const gf = gemma.flush();
+    expect(g1.reasoning + g2.reasoning + g3.reasoning + gf.reasoning).toBe('Let me plan.');
+    expect(g1.answer + g2.answer + g3.answer + gf.answer).toBe('Final SVG ready.');
+
+    const malformed = new ThoughtAnswerStreamRouter();
+    const m1 = malformed.push('<thought I will create ');
+    const m2 = malformed.push('horse_desert.html.<call:createFile(relativePath="horse_desert.html")>');
+    const mf = malformed.flush();
+    expect(m1.reasoning + m2.reasoning + mf.reasoning).toBe('I will create horse_desert.html.');
+    expect(m1.answer + m2.answer + mf.answer).toBe('');
+  });
+
+  it('suppresses stray closing tags and preserves non-tag words like <thoughtful', () => {
+    const router = new ThoughtAnswerStreamRouter();
+    const a1 = router.push('Plan in prefix</thi');
+    const a2 = router.push('nk>\n\nRead <thoughtful note>');
+    const af = router.flush();
+    expect(a1.answer + a2.answer + af.answer).toBe('Plan in prefix\n\nRead <thoughtful note>');
+  });
+});
+
+describe('thoughtMarkup helpers', () => {
+  it('strips malformed unclosed <thought openers and channel blocks without harming prose', () => {
+    expect(
+      extractThoughtAndCleanText('<thought I will create horse_desert.html'),
+    ).toEqual({
+      cleanText: '',
+      thought: 'I will create horse_desert.html',
+    });
+
+    expect(
+      extractThoughtAndCleanText('<|channel>thought\nInternal plan<channel|>Done! <thoughtful>'),
+    ).toEqual({
+      cleanText: 'Done! <thoughtful>',
+      thought: 'Internal plan',
+    });
+
+    expect(stripThoughtWrapperTags('<thought>Keep inner </thought><channel|>text')).toBe('Keep inner text');
+  });
+
+  it('adapts system prompt to native thinking when model natively supports reasoning', () => {
+    const prompt = '- Formulate a clear strategy in your internal <thought>...</thought>.\n5. Always wrap internal reasoning in <thought>...</thought> tags. Only text outside those tags is shown to the user.';
+    const adapted = adaptPromptForNativeReasoning(prompt);
+    expect(adapted).not.toContain('<thought>...</thought>');
+    expect(adapted).toContain('native thinking channel');
   });
 });
 

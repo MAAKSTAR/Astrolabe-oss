@@ -42,3 +42,28 @@ export function partitionTimelineIntoBlocks(timeline?: TimelineEvent[]): Timelin
 
   return blocks;
 }
+
+const STREAM_THOUGHT_PATTERNS: RegExp[] = [
+  /<\|?(?:thought|think|reasoning|reason|thinking)(?:\s*\|?>|(?=[ \t]+\S|\r?\n|$))[\s\S]*?(?:<\/(?:thought|think|reasoning|reason|thinking|channel)\s*\|?>|<\|?end_of_thought\|?>|<\|?end_thinking\|?>|<\|?channel\|?>|<channel\|>|<\|?channel>(?:final|model)(?:<\|message\|>)?|$)/gi,
+  /<\|?channel\|?>(?:thought|analysis|thinking)[\s\S]*?(?:<\/channel\s*\|?>|<\|?channel\|?>|<channel\|>|<\|?channel>(?:final|model)(?:<\|message\|>)?|$)/gi,
+];
+
+/**
+ * Strips any leaked LLM thought/channel markup (including malformed `<thought ...`
+ * openers missing `>`) before rendering chat text in the webview.
+ */
+export function stripLeakedThoughtMarkup(rawText: string, trimEdges = true): string {
+  let cleaned = rawText || '';
+  for (const pattern of STREAM_THOUGHT_PATTERNS) {
+    cleaned = cleaned.replace(pattern, '');
+  }
+  cleaned = cleaned
+    .replace(/<\|?channel\|?>(?:thought|analysis|thinking|final|model)(?:<\|message\|>)?/gi, '')
+    .replace(/<channel\|thought>/gi, '')
+    .replace(/<\|?(?:thought|think|reasoning|reason|thinking)(?:\s*\|?>|(?=[ \t]+\S|\r?\n|$))/gi, '')
+    .replace(/<\/(?:thought|think|reasoning|reason|thinking|channel)\s*\|?>/gi, '')
+    .replace(/<\|?(?:start_of_thought|begin_of_thought|end_of_thought|start_thinking|end_thinking)\|?>/gi, '')
+    .replace(/<channel\|>/gi, '')
+    .replace(/<\|?channel\|?>/gi, '');
+  return trimEdges ? cleaned.trim() : cleaned;
+}

@@ -22,6 +22,7 @@ import { getVsCodeApi } from './vscodeApi'
 import { buildEffectiveHistory, type ContextFileItem } from './utils/dragDropContext'
 import { computeThreadTokenStats } from './utils/threadTokenStats'
 import { resolveToolStepMeta } from './utils/toolStepMetadata'
+import { stripLeakedThoughtMarkup } from './utils/timelineBlocks'
 import type { SkillSummary } from './utils/slashCommandMatch'
 
 import { MotionStudioPanel } from './components/MotionStudioPanel'
@@ -1121,23 +1122,27 @@ export default function App() {
               const lastItem = timeline[timeline.length - 1];
               let nextFlatText = lastMsg.text || '';
               if (lastItem && lastItem.type === 'text' && lastItem.status === 'running') {
+                const updatedContent = stripLeakedThoughtMarkup((lastItem.content || '') + chunk, false);
                 timeline[timeline.length - 1] = {
                   ...lastItem,
-                  content: (lastItem.content || '') + chunk,
+                  content: updatedContent,
                 };
-                nextFlatText += chunk;
+                nextFlatText = stripLeakedThoughtMarkup(nextFlatText + chunk, false);
               } else if (chunk.trim().length > 0) {
-                timeline.push({
-                  id: 'text-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
-                  type: 'text',
-                  status: 'running',
-                  content: chunk,
-                });
-                const needsGap =
-                  nextFlatText.length > 0 &&
-                  !/\s$/.test(nextFlatText) &&
-                  !/^\s/.test(chunk);
-                nextFlatText = nextFlatText + (needsGap ? '\n\n' : '') + chunk;
+                const cleanChunk = stripLeakedThoughtMarkup(chunk, false);
+                if (cleanChunk.trim().length > 0) {
+                  timeline.push({
+                    id: 'text-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
+                    type: 'text',
+                    status: 'running',
+                    content: cleanChunk,
+                  });
+                  const needsGap =
+                    nextFlatText.length > 0 &&
+                    !/\s$/.test(nextFlatText) &&
+                    !/^\s/.test(cleanChunk);
+                  nextFlatText = nextFlatText + (needsGap ? '\n\n' : '') + cleanChunk;
+                }
               }
 
               copy[targetIdx] = {
@@ -1162,23 +1167,8 @@ export default function App() {
               
               const finalText = message.text || '';
               
-              // Clean up <thought> and <think> tags from the final text
-              let cleanedText = finalText
-                .replace(/<\|?thought[^>]*>[\s\S]*?<\/thought>/gi, '')
-                .replace(/<\|?think[^>]*>[\s\S]*?<\/think>/gi, '')
-                .replace(/<\|?channel[^>]*>[\s\S]*?<\/channel>/gi, '')
-                .replace(/<\|?channel\|?>thought[\s\S]*?<\|?channel\|?>/gi, '')
-                .replace(/<reasoning[^>]*>[\s\S]*?<\/reasoning>/gi, '')
-                .replace(/<reason[^>]*>[\s\S]*?<\/reason>/gi, '')
-                .replace(/<\|?thought[^>]*>/gi, '')
-                .replace(/<\/thought>/gi, '')
-                .replace(/<\|?think[^>]*>/gi, '')
-                .replace(/<\/think>/gi, '')
-                .replace(/<\|?channel[^>]*>/gi, '')
-                .replace(/<\/channel>/gi, '')
-                .replace(/<\|?end_of_thought\|?>/gi, '')
-                .replace(/<\|?start_of_thought\|?>/gi, '')
-                .trim();
+              // Clean up <thought>, <think>, channel, and malformed thought tags from the final text
+              const cleanedText = stripLeakedThoughtMarkup(finalText, true);
 
               const timeline = [...(lastMsg.timeline || [])];
               

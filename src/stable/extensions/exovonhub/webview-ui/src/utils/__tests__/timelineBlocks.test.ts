@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { partitionTimelineIntoBlocks } from '../timelineBlocks';
+import { partitionTimelineIntoBlocks, stripLeakedThoughtMarkup } from '../timelineBlocks';
 import type { TimelineEvent } from '../../types';
 
 describe('partitionTimelineIntoBlocks', () => {
@@ -42,5 +42,13 @@ describe('partitionTimelineIntoBlocks', () => {
     if (blocks[0].kind === 'steps') {
       expect(blocks[0].items).toHaveLength(2);
     }
+  });
+});
+
+describe('stripLeakedThoughtMarkup', () => {
+  it('removes malformed <thought and Gemma channel thought leaks while preserving real answer', () => {
+    expect(stripLeakedThoughtMarkup('<thought I will create horse_desert.html')).toBe('');
+    expect(stripLeakedThoughtMarkup('<|channel>thought\nPlan<channel|>  Ready!')).toBe('Ready!');
+    expect(stripLeakedThoughtMarkup(' <thoughtful> world', false)).toBe(' <thoughtful> world');
   });
 });
