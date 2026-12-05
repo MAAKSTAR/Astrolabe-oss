@@ -249,6 +249,7 @@ jobs:
       - name: Build Native AI Daemon (Windows MSVC)
         env:
           LLAMA_OPENSSL: "OFF"
+          BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
         run: |
           cd daemon
           cargo build --release
