@@ -10,9 +10,36 @@ import { InspectorProxy } from './InspectorProxy';
 import { IBrainCoordinator } from '../types/shared';
 import { McpClientRouter } from './mcp/McpClientRouter';
 import { buildOpenAiPayload } from './modelMapper';
+import { getModelPreference } from './ModelPreferencesStore';
+import { RuntimeManagerService } from './RuntimeManagerService';
+import {
+  computeFallbackCompletionTps,
+  extractTimingMetrics,
+  mergeUsageAndTimings,
+  ThinkTagStreamNormalizer,
+  ThoughtAnswerStreamRouter,
+  ToolCallAccumulator,
+} from './openAiStreamHelpers';
+import { extractToolNameCalls, StreamingToolProgressTracker } from './streamingToolProgress';
 import { StateGraphCheckpointer, StateGraphCheckpoint } from './checkpoint/StateGraphCheckpointer';
+import { normalizeWorkspaceAgentPath, resolveSafeWorkspacePath } from './tools/workspacePath';
 import { DiffusionChatService, classifyDiffusionModel, extractInitImage } from './DiffusionChatService';
 import { buildProjectMemoryIndex, queryProjectMemory, saveProjectMemorySession } from './ProjectMemoryService';
+import { getReasoningCapabilities, clampReasoningSelection, type DaemonReasoningCapabilities, type ReasoningCapabilities } from './reasoningCapabilities';
+import {
+  AUTO_COMPACTION_THRESHOLD,
+  compactAgentMessagesIntelligently,
+  computeProjectedContextTokens,
+  estimateOpenAiContextTokens,
+  resolveEffectiveMaxContextTokens,
+  shouldTriggerAutoCompaction,
+} from './autoCompaction';
+import {
+  buildAgentsMdContext,
+  buildSkillsCatalogContext,
+  discoverSkillsSnapshot,
+  executeUseSkillTool,
+} from './skillsRegistry';
 
 let GoogleGenAIClass: any = null;
 
@@ -45,9 +72,12 @@ export interface PlanStep {
 }
 
 export interface AgentUpdate {
-  type: 'log' | 'toolStart' | 'agentToolComplete' | 'complete' | 'cancelled' | 'plan' | 'reasoning' | 'finalAnswer' | 'planReview' | 'diffs' | 'usage' | 'chat' | 'preemptingQueue' | 'agentFocusNodes' | 'promptProgress' | 'diffusionProgress' | 'metrics' | 'checkpointCreated' | 'checkpointRollbackComplete' | 'contextAutoCompacted';
+  type: 'log' | 'toolPreparing' | 'toolStart' | 'agentToolComplete' | 'complete' | 'cancelled' | 'plan' | 'reasoning' | 'answerChunk' | 'finalAnswer' | 'planReview' | 'diffs' | 'usage' | 'chat' | 'preemptingQueue' | 'agentFocusNodes' | 'promptProgress' | 'diffusionProgress' | 'metrics' | 'checkpointCreated' | 'checkpointRollbackComplete' | 'contextAutoCompacted';
   text?: string;
   logType?: string;
+  streamToolKey?: string;
+  partialTarget?: string;
+  bytesStreamed?: number;
   toolId?: string;
   toolName?: string;
   toolArgs?: string;
@@ -76,38 +106,6 @@ export interface AgentUpdate {
   maxContextTokens?: number;
 }
 
-function estimateOpenAiMessagesTokens(messages: any[], toolsChars: number): number {
-  let chars = toolsChars;
-  for (const msg of messages) {
-    if (typeof msg?.content === 'string') {
-      chars += msg.content.length;
-    } else if (Array.isArray(msg?.content)) {
-      chars += JSON.stringify(msg.content).length;
-    }
-    if (msg?.tool_calls) {
-      chars += JSON.stringify(msg.tool_calls).length;
-    }
-  }
-  return Math.round(chars / 3.8);
-}
-
-function estimateGeminiMessagesTokens(messages: any[]): number {
-  let chars = 0;
-  for (const m of messages) {
-    if (m?.parts) {
-      for (const p of m.parts) {
-        if (typeof p.text === 'string') {
-          chars += p.text.length;
-        }
-        if (p.functionResponse?.response && typeof p.functionResponse.response.result === 'string') {
-          chars += p.functionResponse.response.result.length;
-        }
-      }
-    }
-  }
-  return Math.round(chars / 3.8);
-}
-
 export class AgentOrchestrator {
   public isExecuting: boolean = false;
   private fsTools: FileSystemTools;
@@ -118,6 +116,7 @@ export class AgentOrchestrator {
   private _cancelled: boolean = false;
   private _planApprovalResolver?: (result: { approved: boolean, feedback?: string, cancelled?: boolean }) => void;
   private _engineCtxSize?: number;
+  private _activeModelReasoningCaps?: DaemonReasoningCapabilities | null;
   private _currentMessageId?: string;
   private _activeHttpRequest?: any;
   private brainCoordinator?: IBrainCoordinator; // To be injected
@@ -201,10 +200,11 @@ export class AgentOrchestrator {
 
   private async revealFileInEditor(relPath: string, startLine?: number, endLine?: number, isEdit: boolean = false): Promise<void> {
     try {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      let fullPath = relPath;
-      if (workspaceRoot && !path.isAbsolute(relPath)) {
-        fullPath = path.join(workspaceRoot, relPath);
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+      const cleanRel = workspaceRoot ? normalizeWorkspaceAgentPath(relPath, workspaceRoot) : relPath;
+      let fullPath = cleanRel;
+      if (workspaceRoot && !path.isAbsolute(cleanRel)) {
+        fullPath = path.join(workspaceRoot, cleanRel);
       }
       if (!fs.existsSync(fullPath)) {
         return;
@@ -284,6 +284,7 @@ export class AgentOrchestrator {
       this._planApprovalResolver({ approved: false, cancelled: true });
       this._planApprovalResolver = undefined;
     }
+    this.terminalTools.dispose();
     this.onUpdate({ type: 'log', text: '⏹️ Agent execution stopped by user.', logType: 'info' });
     this.onUpdate({ type: 'cancelled', text: 'Agent execution stopped by user.' });
     this.onUpdate({ type: 'complete' });
@@ -328,6 +329,7 @@ export class AgentOrchestrator {
    */
   public dispose() {
     this._cancelled = true;
+    this.terminalTools.dispose();
     if (this.mcpRouter) {
       this.mcpRouter.dispose();
     }
@@ -396,7 +398,19 @@ export class AgentOrchestrator {
   /**
    * Initiates the Plan-Execute-Verify agent loop
    */
-  public async execute(prompt: string, model: string = 'Qwen/Qwen3-235B-A22B-Instruct-2507', previousMessages: any[] = [], messageId?: string, images?: string[]) {
+  public async execute(
+    prompt: string,
+    model: string = 'Qwen/Qwen3-235B-A22B-Instruct-2507',
+    previousMessages: any[] = [],
+    messageId?: string,
+    images?: string[],
+    options?: {
+      reasoningMode?: 'auto' | 'on' | 'off';
+      reasoningEffort?: string;
+      planLevel?: 'none' | 'auto' | 'strict';
+      taggedSkills?: string[];
+    },
+  ) {
     if (this.isExecuting) {
       this.onUpdate({ type: 'log', text: '⚠️ Mutex Block: Agent is already executing a task. Please wait or cancel the current execution.', logType: 'error' });
       return;
@@ -508,13 +522,41 @@ export class AgentOrchestrator {
       const isLocalModel = resolvedModel.startsWith('local:') || resolvedModel === 'local-custom-model';
       const config = vscode.workspace.getConfiguration('exovonhub');
       const { DEFAULT_LOCAL_SYSTEM_PROMPT } = require('./prompts');
+      const savedReasoningPref = getModelPreference(resolvedModel);
+      const preflightReasoningCaps = isLocalModel
+        ? (await this.fetchLocalModelReasoningCapabilities(resolvedModel),
+           getReasoningCapabilities(resolvedModel, {
+             reasoning_capabilities: this._activeModelReasoningCaps ?? undefined,
+           }))
+        : getReasoningCapabilities(resolvedModel);
+      const clampedReasoning = clampReasoningSelection(
+        options?.reasoningMode ?? savedReasoningPref?.reasoningMode ?? 'auto',
+        (options?.reasoningEffort ?? savedReasoningPref?.reasoningEffort ?? 'auto') as any,
+        preflightReasoningCaps,
+      );
+      const effectiveReasoningMode: 'auto' | 'on' | 'off' = clampedReasoning.mode;
+      const effectiveReasoningEffort: string = clampedReasoning.effort;
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+      const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
+      const agentsMdContext = buildAgentsMdContext(skillsSnapshot.agentsMdDocs);
+      const skillsCatalogContext = buildSkillsCatalogContext(skillsSnapshot.skills);
 
       let systemInstruction: string;
       if (isLocalModel) {
-        const localPrompt = config.get<string>('localModelSystemPrompt') || DEFAULT_LOCAL_SYSTEM_PROMPT;
-        systemInstruction = `${resolvedModel.toLowerCase().includes('qwen') ? '<think>\n' : ''}${localPrompt}`;
+        const rawPrompt = config.get<string>('localModelSystemPrompt');
+        const localPrompt = (rawPrompt && !rawPrompt.includes('Exovon IDE')) ? rawPrompt : DEFAULT_LOCAL_SYSTEM_PROMPT;
+        const needsSoftThinkPrefix =
+          preflightReasoningCaps.supported &&
+          preflightReasoningCaps.source === 'heuristic' &&
+          resolvedModel.toLowerCase().includes('qwen') &&
+          effectiveReasoningMode !== 'off';
+        systemInstruction = `${needsSoftThinkPrefix ? '<think>\n' : ''}${localPrompt}`;
       } else {
-        systemInstruction = `${resolvedModel.includes('Qwen') ? '<think>\n' : ''}<|SYSTEM_BOUNDARY_START|>
+        const needsCloudSoftThink =
+          preflightReasoningCaps.supported &&
+          resolvedModel.toLowerCase().includes('qwen') &&
+          effectiveReasoningMode !== 'off';
+        systemInstruction = `${needsCloudSoftThink ? '<think>\n' : ''}<|SYSTEM_BOUNDARY_START|>
 You are Astrolabe, a powerful autonomous AI assistant and software engineer embedded in Astrolabe IDE.
 You are helping the user research topics, analyze documentation, design architectures, and inspect, build, or deploy their workspace.
 Execute the tasks by invoking the provided tools in a step-by-step Plan-Execute-Verify loop.
@@ -601,6 +643,11 @@ MANDATORY RULES:
 2. Whenever exploration or modification is required, emit the <call:...> tag immediately.
 <|SYSTEM_BOUNDARY_END|>`;
       }
+      if (options?.planLevel === 'strict') {
+        systemInstruction += '\n\n[PLANNING POLICY: STRICT]\nCall `submitPlan(title="...", plan="...")` for user approval before modifying workspace files.';
+      } else if (options?.planLevel === 'none') {
+        systemInstruction += '\n\n[PLANNING POLICY: DIRECT]\nExecute edits directly without pausing for `submitPlan` unless the user explicitly asks for a plan review.';
+      }
 
       // Before calling LLM, force flush the brain and get context
       let brainContext = '';
@@ -608,7 +655,6 @@ MANDATORY RULES:
       let memoryContext = '';
       let constitutionContext = '';
       let fullSystemInstruction = '';
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
 
       if (workspaceRoot) {
         // GAP-3: Read goal.md or spec.md
@@ -647,35 +693,16 @@ MANDATORY RULES:
           } catch(e) {}
         }
 
-        // Agent Skills / Awesome Rules Injection
+        // Legacy .cursorrules fallback + open-standard AGENTS.md / SKILL.md progressive disclosure
         let agentRulesContext = '';
-        const rulesLines: string[] = [];
-        
-        // 1. Read .cursorrules fallback
         const cursorRulesPath = path.join(workspaceRoot, '.cursorrules');
         if (fs.existsSync(cursorRulesPath)) {
           try {
-            rulesLines.push(`--- Cursor Rules Fallback ---`);
-            rulesLines.push(fs.readFileSync(cursorRulesPath, 'utf8'));
-          } catch(e) {}
-        }
-        
-        // 2. Read .exovon/skills/*.md
-        const skillsDir = path.join(workspaceRoot, '.exovon', 'skills');
-        if (fs.existsSync(skillsDir) && fs.statSync(skillsDir).isDirectory()) {
-          try {
-            const files = fs.readdirSync(skillsDir);
-            for (const file of files) {
-              if (file.endsWith('.md')) {
-                rulesLines.push(`--- Skill: ${file} ---`);
-                rulesLines.push(fs.readFileSync(path.join(skillsDir, file), 'utf8'));
-              }
+            const cursorContent = fs.readFileSync(cursorRulesPath, 'utf8');
+            if (cursorContent.trim()) {
+              agentRulesContext = `\n\n<|WORKSPACE_SKILLS|>\n--- Cursor Rules Fallback ---\n${cursorContent}\n</|WORKSPACE_SKILLS|>\n`;
             }
           } catch(e) {}
-        }
-        
-        if (rulesLines.length > 0) {
-          agentRulesContext = `\n\n<|WORKSPACE_SKILLS|>\nThe following are strict workspace skills, rules, and framework guidelines you MUST follow for all code generation and analysis in this project:\n${rulesLines.join('\n')}\n</|WORKSPACE_SKILLS|>\n`;
         }
 
         if (this.brainCoordinator) {
@@ -686,8 +713,11 @@ MANDATORY RULES:
           brainContext = await this.brainCoordinator.contextCard(prompt);
         }
 
-        // Keep system instruction 100% static across all turns to preserve KV cache prefix hit rate
-        fullSystemInstruction = `${systemInstruction}${goalContext}${memoryContext}${constitutionContext}${agentRulesContext}`;
+        const workspaceName = path.basename(workspaceRoot) || 'workspace';
+        const workspaceEnvContext = `\n\n<|WORKSPACE_ENVIRONMENT|>\nWorkspace Name: ${workspaceName}\nWorkspace Root (Absolute Path & Terminal CWD): ${workspaceRoot}\nPlatform: ${process.platform}\nTool Path Rule: All file, search, and terminal tools run inside "${workspaceRoot}" automatically. Always pass workspace-relative paths (e.g. ".", "task.md", "src/index.ts"). Never assume or reference "/workspace".\n</|WORKSPACE_ENVIRONMENT|>\n`;
+
+        // Keep system instruction static across turns to preserve KV cache prefix hit rate
+        fullSystemInstruction = `${systemInstruction}${workspaceEnvContext}${goalContext}${memoryContext}${constitutionContext}${agentRulesContext}${agentsMdContext}${skillsCatalogContext}`;
       } else {
         const noWorkspaceAlert = `
 
@@ -722,7 +752,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             }
           }
         } catch(e) {}
-        fullSystemInstruction = `${systemInstruction}\n${noWorkspaceAlert}${globalConstTOC}`;
+        fullSystemInstruction = `${systemInstruction}\n${noWorkspaceAlert}${globalConstTOC}${agentsMdContext}${skillsCatalogContext}`;
       }
 
       // BP-6: Input Sanitization - Safely truncate prompt to prevent token limit crashes
@@ -760,8 +790,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           }
         }
         
-        // Context Compaction: Strictly keep last 16 turns in active prompt context
-        const MAX_HISTORY_TURNS = 16;
+        // Preserve generous recent turn window; intelligent 85% auto-compaction summarizes older turns dynamically when needed.
+        const MAX_HISTORY_TURNS = 64;
         if (historyContents.length > MAX_HISTORY_TURNS) {
           const firstTwo = historyContents.slice(0, 2);
           const recent = historyContents.slice(-(MAX_HISTORY_TURNS - 2));
@@ -827,9 +857,17 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       let nudgeCount = 0;
       let lastStreamingText = '';
       let lastMeasuredTps: number | undefined;
+      let lastPromptTokens: number | undefined;
+      let lastPromptTokensBaseCount: number | undefined;
+      let lastPromptTps: number | undefined;
+      let turnPeakPromptTokens = 0;
+      let turnTotalEvaluatedPromptTokens = 0;
       let turnTotalCompletionTokens = 0;
       let turnTotalGenerationTimeMs = 0;
+      let turnTotalPromptTimeMs = 0;
+      let lastCompletionTimeMs: number | undefined;
       let stepTpsList: number[] = [];
+      let promptTpsList: number[] = [];
 
       // UNLIMITED REASONING STEPS: The agent continues until finished or cancelled.
       // Terminated strictly if the same tool is invoked 25+ times consecutively with no other tools.
@@ -847,40 +885,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           logType: 'info'
         });
 
-        // --- Threshold-Based Context Retention (No Pruning Until 75% Capacity) ---
-        // In multi-turn agent loops, keeping raw tool outputs intact maintains exact message fidelity.
-        // We only compress older tool payloads once total tokens exceed 75% of model context.
-        const geminiTokens = estimateGeminiMessagesTokens(messages);
-        const geminiLimit = 1000000;
-        if (geminiTokens >= geminiLimit * 0.75) {
-          const SAFE_MESSAGES = 10;
-          if (messages.length > SAFE_MESSAGES + 2) {
-            for (let i = 1; i < messages.length - SAFE_MESSAGES; i++) {
-              const msg = messages[i];
-              if (msg.role === 'user' && msg.parts) {
-                for (const part of msg.parts) {
-                  if (part.functionResponse && part.functionResponse.response && typeof part.functionResponse.response.result === 'string') {
-                    const resText = part.functionResponse.response.result;
-                    if (resText.length > 1000) {
-                      part.functionResponse.response.result = resText.substring(0, 400) + `\n...[HISTORICAL TOOL OUTPUT COMPACTED - ${resText.length - 400} bytes truncated for context headroom]`;
-                    }
-                  }
-                }
-              }
-            }
-            const afterGeminiTokens = estimateGeminiMessagesTokens(messages);
-            if (afterGeminiTokens < geminiTokens) {
-              this.onUpdate({
-                type: 'contextAutoCompacted',
-                beforeTokens: geminiTokens,
-                afterTokens: afterGeminiTokens,
-                savedTokens: geminiTokens - afterGeminiTokens,
-                maxContextTokens: geminiLimit,
-                text: `Agent auto-compacted older tool payloads (~${geminiTokens.toLocaleString()} → ~${afterGeminiTokens.toLocaleString()} tokens).`,
-              });
-            }
-          }
-        }
+        // Pre-loop history preserved intact; intelligent 85% auto-compaction runs once tool schemas are included.
 
         // 2. STREAMING AI GENERATION TURN
         const startWorldVersion = this.brainCoordinator ? this.brainCoordinator.worldVersion : 0;
@@ -1031,34 +1036,37 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 },
                 {
                   name: 'runCommand',
-                  description: 'Run a bash/terminal command natively in workspace root (requires user approval)',
+                  description: 'Run a bash/terminal command natively in workspace root (requires user approval). Automatically waits for completion (up to waitSeconds, default 45s) before returning.',
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: { 
-                      command: { type: 'STRING' as any, description: 'Shell command line to execute' }
+                      command: { type: 'STRING' as any, description: 'Shell command line to execute' },
+                      waitSeconds: { type: 'INTEGER' as any, description: 'Optional max seconds to wait for completion (default 45, max 300).' }
                     },
                     required: ['command']
                   }
                 },
                 {
                   name: 'sendTerminalInput',
-                  description: 'Send input to a hanging interactive terminal process (e.g. answering y/N to prompts).',
+                  description: 'Send input ONLY when a command returned status interactive_prompt.',
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: { 
-                      processId: { type: 'STRING' as any, description: 'The processId returned by a previous interactive runCommand call' },
-                      input: { type: 'STRING' as any, description: 'The text to type into the prompt (e.g. "y" or "n"). Do not include trailing newlines.' }
+                      processId: { type: 'STRING' as any, description: 'The processId returned by an interactive runCommand call' },
+                      input: { type: 'STRING' as any, description: 'The text to type into the prompt (e.g. "y" or "n"). Do not include trailing newlines.' },
+                      waitSeconds: { type: 'INTEGER' as any, description: 'Optional max seconds to wait after sending input.' }
                     },
                     required: ['processId', 'input']
                   }
                 },
                 {
                   name: 'checkTerminalStatus',
-                  description: 'Check the latest output logs of a background terminal process.',
+                  description: 'Event-driven wait for a still-running command: blocks up to waitSeconds (default 30s) until the script finishes or yields new output. Do not poll rapidly in loops.',
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: { 
-                      processId: { type: 'STRING' as any, description: 'The processId returned by a previous interactive runCommand call' }
+                      processId: { type: 'STRING' as any, description: 'The processId returned when runCommand returned status running' },
+                      waitSeconds: { type: 'INTEGER' as any, description: 'Optional max seconds to wait for completion (default 30, max 300).' }
                     },
                     required: ['processId']
                   }
@@ -1209,6 +1217,17 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   }
                 },
                 {
+                  name: 'useSkill',
+                  description: 'Load the full SKILL.md instructions and companion files for a listed open-standard Skill by name or id.',
+                  parameters: {
+                    type: 'OBJECT' as any,
+                    properties: {
+                      name: { type: 'STRING' as any, description: 'The skill id or name (e.g. "frontend-design" or "/frontend-design").' }
+                    },
+                    required: ['name']
+                  }
+                },
+                {
                   name: 'createDoc',
                   description: 'Creates and saves a structured Markdown document (research reports, architectural synthesis, design specs, user guides, meeting notes) and automatically renders its live preview side-by-side in Astrolabe without cluttering the chat.',
                   parameters: {
@@ -1233,19 +1252,127 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           });
         }
 
+        // Intelligent 85% auto-compaction across Gemini, Cloud OpenAI, and Local daemon models
+        const effectiveMaxContextTokens = await this.resolveRuntimeMaxContextTokens(resolvedModel, savedReasoningPref?.ctxSize);
+        const projectedContextTokens = computeProjectedContextTokens({
+          messages,
+          systemInstruction: fullSystemInstruction,
+          toolDeclarations: functionDeclarations,
+          reportedPromptTokens: lastPromptTokens,
+          reportedTokensBaseMessagesCount: lastPromptTokensBaseCount,
+        });
+        if (shouldTriggerAutoCompaction(projectedContextTokens, effectiveMaxContextTokens, AUTO_COMPACTION_THRESHOLD)) {
+          const preRatioPct = Math.round((projectedContextTokens / Math.max(1, effectiveMaxContextTokens)) * 100);
+          this.onUpdate({
+            type: 'log',
+            text: `[Auto-Compaction] Context usage reached ${preRatioPct}% (${projectedContextTokens.toLocaleString()}/${effectiveMaxContextTokens.toLocaleString()} tokens >= 85%). Summarizing earlier turns intelligently...`,
+            logType: 'info',
+          });
+          const compaction = await compactAgentMessagesIntelligently({
+            messages,
+            systemInstruction: fullSystemInstruction,
+            toolDeclarations: functionDeclarations,
+            maxContextTokens: effectiveMaxContextTokens,
+            reportedPromptTokens: projectedContextTokens,
+            summarizeWithLlm: async (sumSystemPrompt, sumUserPrompt) => {
+              if ((resolvedModel.startsWith('gemini') || resolvedModel.startsWith('gemma')) && this.ai) {
+                const sumStream = await this.ai.models.generateContentStream({
+                  model: resolvedModel,
+                  contents: [{ role: 'user', parts: [{ text: sumUserPrompt }] }],
+                  config: { systemInstruction: sumSystemPrompt },
+                });
+                let out = '';
+                for await (const c of sumStream) {
+                  for (const part of c.candidates?.[0]?.content?.parts || []) {
+                    if (part.text) out += part.text;
+                  }
+                }
+                return out;
+              }
+              const sumStream = this.executeOpenAiStream(
+                resolvedModel,
+                [{ role: 'user', parts: [{ text: sumUserPrompt }] }],
+                [],
+                sumSystemPrompt,
+                { mode: 'off', effort: 'auto' },
+              );
+              let out = '';
+              for await (const c of sumStream) {
+                for (const part of c.candidates?.[0]?.content?.parts || []) {
+                  if (part.text) out += part.text;
+                }
+              }
+              return out;
+            },
+          });
+          if (compaction.compacted) {
+            messages = compaction.messages;
+            lastPromptTokens = compaction.afterTokens;
+            lastPromptTokensBaseCount = messages.length;
+            this.onUpdate({
+              type: 'contextAutoCompacted',
+              beforeTokens: compaction.beforeTokens,
+              afterTokens: compaction.afterTokens,
+              savedTokens: compaction.savedTokens,
+              maxContextTokens: effectiveMaxContextTokens,
+              text: `Agent auto-compacted context (${compaction.usedLlm ? 'LLM summary' : 'structured brief'}, ~${compaction.beforeTokens.toLocaleString()} → ~${compaction.afterTokens.toLocaleString()} tokens).`,
+            });
+          }
+        }
+        lastPromptTokensBaseCount = messages.length;
+
         // A3: API retry with exponential backoff (3 attempts)
         let responseStream: any;
 
         if (resolvedModel.startsWith('gemini') || resolvedModel.startsWith('gemma')) {
+          const geminiConfig: any = {
+            systemInstruction: fullSystemInstruction,
+            tools: [{ functionDeclarations }]
+          };
+          if (
+            preflightReasoningCaps.supported &&
+            (resolvedModel.includes('gemini-2.5') || resolvedModel.includes('gemini-3')) &&
+            (effectiveReasoningMode !== 'auto' || effectiveReasoningEffort !== 'auto')
+          ) {
+            if (resolvedModel.includes('gemini-3')) {
+              const levelMap: Record<string, string> = {
+                minimal: 'MINIMAL',
+                low: 'LOW',
+                medium: 'MEDIUM',
+                high: 'HIGH',
+              };
+              const targetLevel =
+                effectiveReasoningMode === 'off' && preflightReasoningCaps.canToggle
+                  ? 'MINIMAL'
+                  : levelMap[effectiveReasoningEffort];
+              geminiConfig.thinkingConfig = {
+                includeThoughts: true,
+                ...(targetLevel ? { thinkingLevel: targetLevel } : {}),
+              };
+            } else {
+              const budgetMap: Record<string, number> = {
+                minimal: 1024,
+                low: 2048,
+                medium: 8192,
+                high: 16384,
+                max: 24576,
+                auto: -1,
+              };
+              geminiConfig.thinkingConfig =
+                effectiveReasoningMode === 'off' && preflightReasoningCaps.canToggle
+                  ? { thinkingBudget: 0, includeThoughts: false }
+                  : {
+                      includeThoughts: true,
+                      thinkingBudget: budgetMap[effectiveReasoningEffort] ?? -1,
+                    };
+            }
+          }
           for (let attempt = 1; attempt <= 3; attempt++) {
             try {
               responseStream = await this.ai.models.generateContentStream({
                 model: resolvedModel,
                 contents: messages,
-                config: {
-                  systemInstruction: fullSystemInstruction,
-                  tools: [{ functionDeclarations }]
-                }
+                config: geminiConfig,
               });
               break; // Success — exit retry loop
             } catch (apiError: any) {
@@ -1261,7 +1388,20 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         } else {
           for (let attempt = 1; attempt <= 3; attempt++) {
             try {
-              responseStream = this.executeOpenAiStream(resolvedModel, messages, functionDeclarations, fullSystemInstruction);
+              responseStream = this.executeOpenAiStream(
+                resolvedModel,
+                messages,
+                functionDeclarations,
+                fullSystemInstruction,
+                {
+                  mode: effectiveReasoningMode,
+                  effort: effectiveReasoningEffort,
+                  supported: preflightReasoningCaps.supported,
+                  canToggle: preflightReasoningCaps.canToggle,
+                  supportedEfforts: preflightReasoningCaps.efforts,
+                  disableViaEffort: preflightReasoningCaps.disableViaEffort,
+                },
+              );
               break;
             } catch (apiError: any) {
               if (attempt < 3) {
@@ -1285,20 +1425,49 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         let genStartTime: number | undefined;
         let totalGeneratedTokens = 0;
         let stepRecordedHardwareTimings = false;
+        let stepRecordedPromptTimings = false;
         let stepCompletionTokens = 0;
+        const streamRouter = new ThoughtAnswerStreamRouter();
+        const toolTracker = new StreamingToolProgressTracker();
 
         for await (const chunk of responseStream) {
           if (this._cancelled) {
              break;
           }
-          if (chunk.timings?.predicted_per_second && !stepRecordedHardwareTimings) {
-            stepTpsList.push(chunk.timings.predicted_per_second);
-            if (chunk.timings.predicted_ms) turnTotalGenerationTimeMs += chunk.timings.predicted_ms;
-            if (chunk.timings.predicted_n) {
-              turnTotalCompletionTokens += chunk.timings.predicted_n;
-              stepCompletionTokens = chunk.timings.predicted_n;
+          if (Array.isArray(chunk.toolPreparingCalls)) {
+            for (const prep of toolTracker.observeStructuredCalls(chunk.toolPreparingCalls)) {
+              this.onUpdate({ type: 'toolPreparing', ...prep });
             }
-            stepRecordedHardwareTimings = true;
+          }
+          if (chunk.timings) {
+            const t = extractTimingMetrics(chunk.timings);
+            if (t.prompt_tokens !== undefined) {
+              lastPromptTokens = t.prompt_tokens;
+              turnPeakPromptTokens = Math.max(turnPeakPromptTokens, t.prompt_tokens);
+            }
+            if (!stepRecordedPromptTimings && (t.prompt_tps !== undefined || t.prompt_time_ms !== undefined || t.prompt_eval_tokens !== undefined)) {
+              if (t.prompt_tps !== undefined) {
+                lastPromptTps = t.prompt_tps;
+                promptTpsList.push(t.prompt_tps);
+              }
+              if (t.prompt_time_ms !== undefined) turnTotalPromptTimeMs += t.prompt_time_ms;
+              if (t.prompt_eval_tokens !== undefined) {
+                turnTotalEvaluatedPromptTokens += t.prompt_eval_tokens;
+              } else if (t.prompt_tokens !== undefined) {
+                turnTotalEvaluatedPromptTokens += t.prompt_tokens;
+              }
+              stepRecordedPromptTimings = true;
+            }
+            if (t.completion_time_ms !== undefined) lastCompletionTimeMs = t.completion_time_ms;
+            if (t.completion_tps !== undefined && !stepRecordedHardwareTimings) {
+              stepTpsList.push(t.completion_tps);
+              if (t.completion_time_ms !== undefined) turnTotalGenerationTimeMs += t.completion_time_ms;
+              if (t.completion_tokens !== undefined) {
+                turnTotalCompletionTokens += t.completion_tokens;
+                stepCompletionTokens = t.completion_tokens;
+              }
+              stepRecordedHardwareTimings = true;
+            }
           }
           const candidate = chunk.candidates?.[0];
           if (candidate?.content?.parts) {
@@ -1310,8 +1479,18 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 }
                 totalGeneratedTokens += Math.max(1, Math.round(part.text.length / 3.8));
                 streamingText += part.text;
-                // Live stream tokens as reasoning
-                this.onUpdate({ type: 'reasoning', text: part.text });
+                const textPrep = toolTracker.observeTextStream(streamingText);
+                if (textPrep) {
+                  this.onUpdate({ type: 'toolPreparing', ...textPrep });
+                }
+                // Route reasoning vs answer tokens live so post-thought output streams immediately
+                const routed = streamRouter.push(part.text);
+                if (routed.reasoning) {
+                  this.onUpdate({ type: 'reasoning', text: routed.reasoning });
+                }
+                if (routed.answer) {
+                  this.onUpdate({ type: 'answerChunk', text: routed.answer });
+                }
                 
                 // --- INFINITE TEXT LOOP BREAKER (O(1) tail scan, no regex backtracking) ---
                 if (totalGeneratedTokens % 50 === 0 && streamingText.length >= 60) {
@@ -1341,7 +1520,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             });
           }
           if (chunk.usage) {
-            const prompt_tokens = chunk.usage.prompt_tokens ?? chunk.prompt_tokens;
+            const prompt_tokens = chunk.usage.prompt_tokens ?? chunk.prompt_tokens ?? lastPromptTokens;
+            if (typeof prompt_tokens === 'number' && prompt_tokens > 0) {
+              lastPromptTokens = prompt_tokens;
+              turnPeakPromptTokens = Math.max(turnPeakPromptTokens, prompt_tokens);
+            }
             const completion_tokens = chunk.usage.completion_tokens ?? (totalGeneratedTokens > 0 ? totalGeneratedTokens : undefined);
             if (completion_tokens) {
               stepCompletionTokens = completion_tokens;
@@ -1356,14 +1539,18 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             if (completion_tps !== undefined) {
               lastMeasuredTps = completion_tps;
             }
-            this.onUpdate({ 
-              type: 'metrics', 
+            if (typeof chunk.usage.prompt_tps === 'number' && chunk.usage.prompt_tps > 0) {
+              lastPromptTps = chunk.usage.prompt_tps;
+            }
+            const prompt_time_ms = chunk.usage.prompt_time_ms ?? chunk.timings?.prompt_ms;
+            const completion_time_ms = chunk.usage.completion_time_ms ?? chunk.timings?.predicted_ms;
+            // Mid-turn: update active KV context tokens only; defer TPS & full metrics footer until agent turn completes
+            this.onUpdate({
+              type: 'metrics',
               metrics: {
                 prompt_tokens,
-                completion_tokens,
                 total_tokens,
-                completion_tps: completion_tps ?? lastMeasuredTps
-              } 
+              },
             });
             if (total_tokens) {
               this.onUpdate({ type: 'usage', totalTokens: total_tokens });
@@ -1371,6 +1558,9 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           }
           if (chunk.usageMetadata) {
              const prompt_tokens = chunk.usageMetadata.promptTokenCount;
+             if (typeof prompt_tokens === 'number' && prompt_tokens > 0) {
+               lastPromptTokens = prompt_tokens;
+             }
              const completion_tokens = chunk.usageMetadata.candidatesTokenCount ?? (totalGeneratedTokens > 0 ? totalGeneratedTokens : undefined);
              if (completion_tokens) {
                stepCompletionTokens = completion_tokens;
@@ -1391,11 +1581,19 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                type: 'metrics',
                metrics: {
                  prompt_tokens,
-                 completion_tokens,
                  total_tokens,
-                 completion_tps: completion_tps ?? lastMeasuredTps
                }
              });
+          }
+        }
+
+        if (!this._cancelled) {
+          const flushed = streamRouter.flush();
+          if (flushed.reasoning) {
+            this.onUpdate({ type: 'reasoning', text: flushed.reasoning });
+          }
+          if (flushed.answer) {
+            this.onUpdate({ type: 'answerChunk', text: flushed.answer });
           }
         }
 
@@ -1560,7 +1758,15 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               projectmemory: 'queryProjectMemory',
               querymemory: 'queryProjectMemory',
               query_memory: 'queryProjectMemory',
-              getmemory: 'queryProjectMemory'
+              getmemory: 'queryProjectMemory',
+              useskill: 'useSkill',
+              use_skill: 'useSkill',
+              readskill: 'useSkill',
+              read_skill: 'useSkill',
+              loadskill: 'useSkill',
+              load_skill: 'useSkill',
+              activateskill: 'useSkill',
+              activate_skill: 'useSkill',
             };
             const lowerNoUnderscore = rawToolName.toLowerCase().replace(/[\-_]/g, '');
             const toolName = toolAliasMap[lowerNoUnderscore] || toolAliasMap[rawToolName.toLowerCase()] || rawToolName;
@@ -1697,7 +1903,9 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 this.modifiedFiles.add(patchPath);
                 this.onUpdate({ type: 'log', text: `Applied patch to: "${patchPath}"`, logType: 'info' });
                 try {
-                  const fullPath = path.isAbsolute(patchPath) ? patchPath : path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '', patchPath);
+                  const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+                  const cleanPatchRel = wsRoot ? normalizeWorkspaceAgentPath(patchPath, wsRoot) : patchPath;
+                  const fullPath = wsRoot ? resolveSafeWorkspacePath(wsRoot, cleanPatchRel, wsRoot) : patchPath;
                   if (fs.existsSync(fullPath)) {
                     const text = fs.readFileSync(fullPath, 'utf8');
                     const idx = text.indexOf(replaceBlock);
@@ -1780,11 +1988,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   tavilyKey
                 });
               } else if (toolName === 'runCommand') {
-                result = await this.terminalTools.runCommand(call.args.command);
+                result = await this.terminalTools.runCommand(call.args.command, call.args.waitSeconds);
               } else if (toolName === 'sendTerminalInput') {
-                result = await this.terminalTools.sendTerminalInput(call.args.processId, call.args.input);
+                result = await this.terminalTools.sendTerminalInput(call.args.processId, call.args.input, call.args.waitSeconds);
               } else if (toolName === 'checkTerminalStatus') {
-                result = await this.terminalTools.checkTerminalStatus(call.args.processId);
+                result = await this.terminalTools.checkTerminalStatus(call.args.processId, call.args.waitSeconds);
               } else if (toolName === 'deployToExovonCloud' || toolName === 'deployToCloud') {
                 if (!this.authDelegate) {
                   result = "SYSTEM ERROR: 401 Unauthorized. Instruct the user to log in via the Astrolabe Exovon Panel.";
@@ -1889,6 +2097,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   { name: 'openBrowserPreview', category: 'browser', description: 'Opens URL in VS Code Simple Browser.' },
                   { name: 'highlightBrowserElement', category: 'browser', description: 'Highlights DOM element in live browser preview.' },
                   { name: 'createDoc', category: 'synthesis', description: 'Creates a structured Markdown document (.md) and opens live split preview in Astrolabe without flooding chat.' },
+                  { name: 'useSkill', category: 'planning', description: 'Loads full SKILL.md instructions and companion asset paths for a discovered skill.' },
                   { name: 'generateImage', category: 'agent', description: 'Generates an image or graphic asset using the local Multimodal Diffusion Engine.' }
                 ];
                 const filtered = category === 'all' ? allToolInfo : allToolInfo.filter(t => t.category === category);
@@ -2071,6 +2280,10 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 }
                 fs.writeFileSync(constPath, content, 'utf8');
                 result = `Rule successfully saved to Constitution under "${category}" for eternity (${constPath}).`;
+              } else if (toolName === 'useSkill') {
+                const requestedName = String(call.args.name || call.args.skill || call.args.skillName || call.args.id || '').trim();
+                this.onUpdate({ type: 'log', text: `📚 Loading SKILL.md: "${requestedName}"`, logType: 'info' });
+                result = executeUseSkillTool(skillsSnapshot, requestedName);
               } else if (toolName === 'createDoc') {
                 const title = (call.args.title || 'Untitled Document').trim();
                 const content = (call.args.content || '').trim();
@@ -2089,7 +2302,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 let relativeDisplay: string;
 
                 if (workspaceRoot) {
-                  targetPath = path.isAbsolute(fileName) ? fileName : path.join(workspaceRoot, fileName);
+                  const cleanDocRel = normalizeWorkspaceAgentPath(fileName, workspaceRoot);
+                  targetPath = resolveSafeWorkspacePath(workspaceRoot, cleanDocRel, workspaceRoot);
                   relativeDisplay = path.relative(workspaceRoot, targetPath);
                 } else {
                   const globalDocsDir = path.join(this.getGlobalStorageDir(), 'documents');
@@ -2168,8 +2382,12 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 this.onUpdate({ type: 'log', text: `🎨 Synthesizing visual asset with Diffusion Engine: "${call.args.prompt}"`, logType: 'info' });
                 try {
                   const prompt = call.args.prompt || 'Generated Graphic';
-                  const outputPath = call.args.outputPath || `assets/generated_${Date.now()}.png`;
-                  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '/tmp';
+                  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+                  const rawOutputPath = call.args.outputPath || `assets/generated_${Date.now()}.png`;
+                  const outputPath = workspaceRoot
+                    ? normalizeWorkspaceAgentPath(rawOutputPath, workspaceRoot)
+                    : rawOutputPath;
+                  const effectiveRoot = workspaceRoot || '/tmp';
                   const genRes = await DiffusionChatService.generate(
                     { prompt, size: call.args.size || '1024x1024', outputPath, modality: 'image' },
                     {
@@ -2190,7 +2408,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                     result = 'Image generation cancelled by user.';
                   } else if (genRes.savedPath) {
                     this._lastGeneratedMedia = { savedPath: genRes.savedPath, mediaType: genRes.mediaType, mimeType: genRes.mimeType };
-                    const relPath = path.relative(workspaceRoot, genRes.savedPath);
+                    const relPath = path.relative(effectiveRoot, genRes.savedPath);
                     try {
                       await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(genRes.savedPath));
                     } catch (imgOpenErr: any) {
@@ -2383,20 +2601,36 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       const fallbackPromptTokens = Math.max(1, Math.round(promptChars / 3.8));
       const fallbackCompletionTokens = turnTotalCompletionTokens > 0 ? turnTotalCompletionTokens : Math.max(1, Math.round(completionChars / 3.8));
 
-      let finalAvgTps: number | undefined;
-      if (turnTotalGenerationTimeMs > 0 && turnTotalCompletionTokens > 0) {
-        finalAvgTps = Math.round((turnTotalCompletionTokens / (turnTotalGenerationTimeMs / 1000)) * 10) / 10;
-      } else if (stepTpsList.length > 0) {
-        finalAvgTps = Math.round((stepTpsList.reduce((a, b) => a + b, 0) / stepTpsList.length) * 10) / 10;
-      }
+      const avgOutTps =
+        turnTotalGenerationTimeMs > 0 && turnTotalCompletionTokens > 0
+          ? Math.round((turnTotalCompletionTokens / (turnTotalGenerationTimeMs / 1000)) * 10) / 10
+          : stepTpsList.length > 0
+            ? Math.round((stepTpsList.reduce((a, b) => a + b, 0) / stepTpsList.length) * 10) / 10
+            : lastMeasuredTps;
 
+      const avgPrefillTps =
+        turnTotalPromptTimeMs > 0 && turnTotalEvaluatedPromptTokens > 0
+          ? Math.round((turnTotalEvaluatedPromptTokens / (turnTotalPromptTimeMs / 1000)) * 10) / 10
+          : promptTpsList.length > 0
+            ? Math.round((promptTpsList.reduce((a, b) => a + b, 0) / promptTpsList.length) * 10) / 10
+            : lastPromptTps;
+
+      const effectivePromptTokens =
+        Math.max(lastPromptTokens || 0, turnPeakPromptTokens || 0) || fallbackPromptTokens;
       this.onUpdate({
         type: 'metrics',
         metrics: {
-          prompt_tokens: fallbackPromptTokens,
+          prompt_tokens: effectivePromptTokens,
           completion_tokens: fallbackCompletionTokens,
-          total_tokens: fallbackPromptTokens + fallbackCompletionTokens,
-          completion_tps: finalAvgTps ?? lastMeasuredTps
+          total_tokens: effectivePromptTokens + fallbackCompletionTokens,
+          completion_tps: avgOutTps,
+          ...(avgPrefillTps !== undefined ? { prompt_tps: avgPrefillTps } : {}),
+          ...(turnTotalPromptTimeMs > 0 ? { prompt_time_ms: turnTotalPromptTimeMs } : {}),
+          ...(turnTotalGenerationTimeMs > 0
+            ? { completion_time_ms: turnTotalGenerationTimeMs }
+            : lastCompletionTimeMs !== undefined
+              ? { completion_time_ms: lastCompletionTimeMs }
+              : {}),
         }
       });
 
@@ -2588,7 +2822,6 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       const targetModel = activeModel || config.get<string>('preferredModel') || 'Qwen/Qwen3-235B-A22B-Instruct-2507';
 
       const saved = await saveProjectMemorySession(workspaceRoot, targetModel, messages, async (summaryPrompt) => {
-        this.onUpdate({ type: 'log', text: `🧠 Extracting permanent project memory in background using active model (${targetModel})...`, logType: 'info' });
         let rawSummaryText = '';
         if ((targetModel.startsWith('gemini') || targetModel.startsWith('gemma')) && this.ai) {
           const response = await this.ai.models.generateContent({
@@ -2612,11 +2845,74 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       });
 
       if (saved) {
-        this.onUpdate({ type: 'log', text: '💾 Permanent project memory updated.', logType: 'success' });
+        console.log('[ProjectMemory] Background summary saved.');
       }
     } catch (e: any) {
-      this.onUpdate({ type: 'log', text: `⚠️ Failed to update project memory: ${e.message}`, logType: 'warning' });
+      console.warn('[ProjectMemory] Background summary skipped:', e?.message || String(e));
     }
+  }
+
+  private async fetchLocalModelReasoningCapabilities(model: string): Promise<void> {
+    if (model !== 'local-custom-model' && !model.startsWith('local:')) return;
+    try {
+      const fetch = (await import('node-fetch')).default;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 800);
+      const res = await fetch('http://127.0.0.1:47990/v1/health', { signal: controller.signal as any });
+      clearTimeout(timeout);
+      if (res.ok) {
+        const data = await res.json() as any;
+        if (typeof data?.ctx_size === 'number' && data.ctx_size > 0) {
+          this._engineCtxSize = data.ctx_size;
+        }
+        if (data?.active_reasoning_capabilities) {
+          this._activeModelReasoningCaps = data.active_reasoning_capabilities;
+          return;
+        }
+      }
+      const cleanName = (model.startsWith('local:') ? model.slice('local:'.length) : model).toLowerCase();
+      const mRes = await fetch('http://127.0.0.1:47990/v1/models');
+      if (mRes.ok) {
+        const mJson = await mRes.json() as any;
+        const match = Array.isArray(mJson?.data)
+          ? mJson.data.find((m: any) =>
+              String(m.id || '').toLowerCase() === cleanName ||
+              String(m.name || '').toLowerCase() === cleanName ||
+              String(m.id || '').toLowerCase().endsWith(`/${cleanName}`) ||
+              String(m.id || '').toLowerCase().endsWith(`\\${cleanName}`),
+            )
+          : undefined;
+        if (match?.reasoning_capabilities) {
+          this._activeModelReasoningCaps = match.reasoning_capabilities;
+        }
+      }
+    } catch {}
+  }
+
+  private async resolveRuntimeMaxContextTokens(model: string, savedPrefCtxSize?: number): Promise<number> {
+    const isLocal = model === 'local-custom-model' || model.startsWith('local:');
+    const config = vscode.workspace.getConfiguration('exovonhub');
+    if (isLocal && (!this._engineCtxSize || this._engineCtxSize <= 0)) {
+      try {
+        const fetch = (await import('node-fetch')).default;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 800);
+        const res = await fetch('http://127.0.0.1:47990/v1/health', { signal: controller.signal as any });
+        clearTimeout(timeout);
+        if (res.ok) {
+          const data = await res.json() as any;
+          if (typeof data?.ctx_size === 'number' && data.ctx_size > 0) {
+            this._engineCtxSize = data.ctx_size;
+          }
+        }
+      } catch {}
+    }
+    return resolveEffectiveMaxContextTokens({
+      model,
+      engineCtxSize: this._engineCtxSize,
+      savedPrefCtxSize,
+      localConfigCtxSize: config.get<number>('localContextWindow'),
+    });
   }
 
   private async checkAndEnforceThermalGuard(model: string): Promise<void> {
@@ -2683,7 +2979,20 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     }
   }
 
-  private async *executeOpenAiStream(model: string, messages: any[], functionDeclarations: any[], systemInstruction?: string) {
+  private async *executeOpenAiStream(
+    model: string,
+    messages: any[],
+    functionDeclarations: any[],
+    systemInstruction?: string,
+    reasoningOptions?: {
+      mode?: 'auto' | 'on' | 'off';
+      effort?: string;
+      supported?: boolean;
+      canToggle?: boolean;
+      supportedEfforts?: string[];
+      disableViaEffort?: 'none' | 'off';
+    },
+  ) {
     const openAiMessages: any[] = [];
     
     if (systemInstruction) {
@@ -2779,86 +3088,52 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       }
     }
 
-    // --- THRESHOLD-BASED KV CACHE RETENTION (Preserves 100% Prefix Until 75% Capacity) ---
-    // In local and stateful agent loops, maintaining an exact append-only message prefix ensures
-    // a 100% KV cache hit rate and near-zero TTFT. We strictly do NOT prune or compact until context
-    // reaches 75% of model capacity.
+    // --- THRESHOLD-BASED KV CACHE RETENTION (Preserves 100% Prefix Until 85% Capacity) ---
     const config = vscode.workspace.getConfiguration('exovonhub');
-    const emergencyRetainTurns = 8;
+    const emergencyRetainTurns = 6;
+    const isLocalForBudget = model === 'local-custom-model' || model.startsWith('local:');
+    const targetNameForBudget = model.startsWith('local:') ? model.slice('local:'.length) : model;
+    const savedBudgetPref = targetNameForBudget ? getModelPreference(targetNameForBudget) : undefined;
+    const maxContextTokens = resolveEffectiveMaxContextTokens({
+      model,
+      engineCtxSize: this._engineCtxSize,
+      savedPrefCtxSize: savedBudgetPref?.ctxSize,
+      localConfigCtxSize: config.get<number>('localContextWindow'),
+    });
 
-    // Calculate total estimated tokens in messages + tools
     const openAiToolsChars = JSON.stringify(openAiTools).length;
-    const estimatedTokens = estimateOpenAiMessagesTokens(openAiMessages, openAiToolsChars);
-
-    // Resolve max context limit for the active model (default to 128k for modern local models)
-    let maxContextTokens = config.get<number>('localContextWindow') || 131072;
-    if (this._engineCtxSize && this._engineCtxSize > 0) {
-      maxContextTokens = Math.max(maxContextTokens, this._engineCtxSize);
-    } else if (model.includes('gemini')) {
-      maxContextTokens = 1000000;
-    } else if (model.toLowerCase().includes('qwen')) {
-      maxContextTokens = Math.max(maxContextTokens, 131072);
-    } else if (model.toLowerCase().includes('deepseek')) {
-      maxContextTokens = Math.max(maxContextTokens, 65536);
-    } else if (model.toLowerCase().includes('glm')) {
-      maxContextTokens = Math.max(maxContextTokens, 128000);
-    } else if (model.toLowerCase().includes('mimo')) {
-      maxContextTokens = Math.max(maxContextTokens, 65536);
-    } else if (model.toLowerCase().includes('llama')) {
-      maxContextTokens = Math.max(maxContextTokens, 131072);
-    }
-
+    const estimatedTokens = estimateOpenAiContextTokens(openAiMessages, openAiToolsChars);
     const capacityRatio = estimatedTokens / maxContextTokens;
-    const PRUNE_THRESHOLD = 0.75; // Strict 75% capacity threshold
 
-    if (capacityRatio >= PRUNE_THRESHOLD) {
-      console.log(`[EXOVON KV CACHE] Context threshold reached: ${Math.round(capacityRatio * 100)}% (${estimatedTokens}/${maxContextTokens} tokens). Compacting older intermediate history.`);
-      this.onUpdate({
-        type: 'log',
-        text: `[KV Cache Optimization] Context capacity reached ${Math.round(capacityRatio * 100)}% (${estimatedTokens.toLocaleString()}/${maxContextTokens.toLocaleString()} tokens). Compacting older intermediate history to preserve cache headroom.`,
-        logType: 'info'
-      });
-
+    if (isLocalForBudget && shouldTriggerAutoCompaction(estimatedTokens, maxContextTokens, AUTO_COMPACTION_THRESHOLD)) {
+      console.log(`[EXOVON KV CACHE] Emergency 85% safety backstop reached: ${Math.round(capacityRatio * 100)}% (${estimatedTokens}/${maxContextTokens} tokens).`);
       const preservedCount = emergencyRetainTurns * 2;
       const cutoffIndex = Math.max(2, openAiMessages.length - preservedCount);
 
       for (let i = 1; i < cutoffIndex; i++) {
         const msg = openAiMessages[i];
         if (!msg) continue;
-        if (typeof msg.content === 'string' && msg.content.includes('[COMPACTED CONVERSATION CONTEXT')) {
+        if (typeof msg.content === 'string' && msg.content.includes('<|COMPACTED_WORKING_MEMORY|>')) {
           continue;
         }
-
-        if (msg.role === 'tool') {
-          // Compress older tool outputs to lightweight confirmation
-          if (typeof msg.content === 'string' && msg.content.length > 200) {
-            msg.content = `[Output from ${msg.name || 'tool'} compacted for KV cache (${msg.content.length} chars)]`;
-          }
-        } else if (msg.role === 'user') {
-          if (typeof msg.content === 'string' && msg.content.length > 300) {
-            if (msg.content.includes('[Tool Result') || msg.content.includes('Tool output:') || msg.content.includes('functionResponse')) {
-              msg.content = msg.content.substring(0, 150) + '\n... [Older tool output compacted for KV cache headroom] ...';
-            }
-          }
-        } else if (msg.role === 'assistant') {
-          // For older assistant messages, strip reasoning/thought blocks to save tokens
-          if (typeof msg.content === 'string') {
-            msg.content = msg.content.replace(/<\|?thought\|?>[\s\S]*?(?:<\/thought>|<\|?channel\|?>|$)/gi, '').trim();
-            if (msg.content.length > 500) {
-              msg.content = msg.content.substring(0, 300) + '... [Reasoning condensed for KV cache headroom]';
-            }
+        if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 1600) {
+          msg.content = `${msg.content.slice(0, 900)}\n... [Trimmed ${msg.content.length - 1200} chars from ${msg.name || 'tool'} at 85% budget] ...\n${msg.content.slice(-300)}`;
+        } else if (msg.role === 'assistant' && typeof msg.content === 'string') {
+          msg.content = msg.content.replace(/<\|?thought\|?>[\s\S]*?(?:<\/thought>|<\|?channel\|?>|$)/gi, '').trim();
+          if (msg.content.length > 900) {
+            msg.content = `${msg.content.slice(0, 650)}... [Earlier reasoning trimmed]`;
           }
         }
       }
 
-      const maxSystemChars = Math.max(12000, Math.floor(maxContextTokens * 0.55 * 3.5));
+      const maxSystemChars = Math.max(8000, Math.floor(maxContextTokens * 0.55 * 3.5));
       if (openAiMessages[0]?.role === 'system' && typeof openAiMessages[0].content === 'string' && openAiMessages[0].content.length > maxSystemChars) {
         const rawSys = openAiMessages[0].content;
         const headLen = Math.floor(maxSystemChars * 0.65);
         const tailLen = maxSystemChars - headLen;
         openAiMessages[0].content = `${rawSys.slice(0, headLen)}\n\n... [Excess system context trimmed (${rawSys.length - maxSystemChars} chars) to fit context window] ...\n\n${rawSys.slice(-tailLen)}`;
       }
-      const afterTokens = estimateOpenAiMessagesTokens(openAiMessages, openAiToolsChars);
+      const afterTokens = estimateOpenAiContextTokens(openAiMessages, openAiToolsChars);
       if (afterTokens < estimatedTokens) {
         this.onUpdate({
           type: 'contextAutoCompacted',
@@ -2869,6 +3144,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           text: `Agent auto-compacted older context (~${estimatedTokens.toLocaleString()} → ~${afterTokens.toLocaleString()} tokens).`,
         });
       }
+    } else if (!isLocalForBudget && shouldTriggerAutoCompaction(estimatedTokens, maxContextTokens, AUTO_COMPACTION_THRESHOLD)) {
+      console.log(`[EXOVON KV CACHE] Cloud 85% safety backstop reached: ${Math.round(capacityRatio * 100)}% (${estimatedTokens}/${maxContextTokens} tokens).`);
     } else {
       console.log(`[EXOVON KV CACHE] Append-only mode: ${estimatedTokens}/${maxContextTokens} tokens (${Math.round(capacityRatio * 100)}%). All ${openAiMessages.length} turns preserved intact for prefix caching.`);
     }
@@ -2948,8 +3225,14 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       }
     }
 
-    if (model === 'local-custom-model' || model.startsWith('local:')) {
+    const isLocalTarget = model === 'local-custom-model' || model.startsWith('local:');
+    let supportsRepeatPenalty = true;
+    let savedLocalPref: ReturnType<typeof getModelPreference> = undefined;
+
+    if (isLocalTarget) {
       await this.checkAndEnforceThermalGuard(model);
+      targetModel = model.startsWith('local:') ? model.replace('local:', '') : (config.get<string>('localLlmModelName') || '');
+      savedLocalPref = targetModel ? getModelPreference(targetModel) : undefined;
       const { DaemonManager } = require('./DaemonManager');
       const daemon = DaemonManager.getInstance();
       const isDaemonAlive = await daemon.isAlive();
@@ -2959,6 +3242,19 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         finalHostname = '127.0.0.1';
         gatewayPort = 47990;
         pathStr = '/v1/chat/completions';
+        try {
+          const runtimeSvc = RuntimeManagerService.initialize();
+          if (!runtimeSvc.getState().data) {
+            await Promise.race([
+              runtimeSvc.fetchRuntimes({ silent: true }),
+              new Promise((resolve) => setTimeout(resolve, 600)),
+            ]);
+          }
+          const caps = runtimeSvc.getRuntimeCapabilities(savedLocalPref?.runtimeId);
+          if (caps && caps.supports_repeat_penalty === false) {
+            supportsRepeatPenalty = false;
+          }
+        } catch {}
       } else {
         const localUrlStr = config.get<string>('localLlmBaseUrl') || 'http://localhost:11434/v1';
         try {
@@ -2975,7 +3271,6 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           pathStr = '/v1/chat/completions';
         }
       }
-      targetModel = model.startsWith('local:') ? model.replace('local:', '') : (config.get<string>('localLlmModelName') || '');
     } else {
       const gatewayUrlString = config.get<string>('apiGatewayUrl') || 'https://exovon.in';
       try {
@@ -2992,7 +3287,26 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     }
 
     let endpoint = finalHostname;
-    const payloadObj = buildOpenAiPayload(targetModel, openAiMessages, openAiTools);
+    const configuredTemp = config.get<number>('modelTemperature');
+    const localSampling = isLocalTarget
+      ? {
+          temperature: savedLocalPref?.temperature ?? configuredTemp,
+          topP: savedLocalPref?.topP,
+          topK: savedLocalPref?.topK,
+          minP: savedLocalPref?.minP,
+          repeatPenalty: savedLocalPref?.repeatPenalty,
+          frequencyPenalty: savedLocalPref?.frequencyPenalty,
+          presencePenalty: savedLocalPref?.presencePenalty,
+        }
+      : undefined;
+    const payloadObj = buildOpenAiPayload(
+      targetModel,
+      openAiMessages,
+      openAiTools,
+      isLocalTarget
+        ? { supportsRepeatPenalty, includeUsage: true, sampling: localSampling, reasoning: reasoningOptions }
+        : { reasoning: reasoningOptions },
+    );
 
     const payload = JSON.stringify(payloadObj);
     
@@ -3040,7 +3354,40 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     });
 
     let buffer = '';
-    let activeToolCall: any = null;
+    const toolCallAccumulator = new ToolCallAccumulator();
+    const thinkNormalizer = new ThinkTagStreamNormalizer();
+    let generationStartMs: number | undefined;
+    let streamedChunkCount = 0;
+    let sawUsageOrTimings = false;
+
+    const flushPendingOutputs = function* () {
+      const flushedThink = thinkNormalizer.flush();
+      if (flushedThink) {
+        yield { candidates: [{ content: { parts: [{ text: flushedThink }] } }] };
+      }
+      const completedCalls = toolCallAccumulator.flushAll();
+      if (completedCalls.length > 0) {
+        yield {
+          candidates: [{ content: { parts: completedCalls.map((fc) => ({ functionCall: fc })) } }],
+        };
+      }
+      if (!sawUsageOrTimings && generationStartMs && streamedChunkCount > 0) {
+        const fallbackTps = computeFallbackCompletionTps({
+          generationStartMs,
+          streamedChunkCount,
+        });
+        if (fallbackTps !== undefined) {
+          sawUsageOrTimings = true;
+          yield {
+            candidates: [{ content: { parts: [] } }],
+            usage: {
+              completion_tokens: streamedChunkCount,
+              completion_tps: fallbackTps,
+            },
+          };
+        }
+      }
+    };
 
     try {
       for await (const chunk of responseStream) {
@@ -3049,11 +3396,27 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         buffer = lines.pop() || '';
 
         for (const line of lines) {
-          if (line.trim() === 'data: [DONE]') return;
+          if (line.trim() === 'data: [DONE]') {
+            yield* flushPendingOutputs();
+            return;
+          }
           if (line.startsWith('data: ')) {
             try {
               const data = JSON.parse(line.slice(6));
-              const delta = data.choices?.[0]?.delta;
+              const choice = data.choices?.[0];
+              const delta = choice?.delta;
+
+              const rawReasoning = delta?.reasoning_content || delta?.reasoning || delta?.thought;
+              if (
+                delta?.content ||
+                rawReasoning ||
+                (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0)
+              ) {
+                if (!generationStartMs) {
+                  generationStartMs = Date.now();
+                }
+                streamedChunkCount += 1;
+              }
 
               const formattedChunk: any = { candidates: [{ content: { parts: [] } }] };
               if (data.prompt_tokens) {
@@ -3062,48 +3425,73 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               if (data.prompt_processed !== undefined) {
                 formattedChunk.prompt_processed = data.prompt_processed;
               }
-              if (data.usage) {
-                formattedChunk.usage = data.usage;
-              }
               if (data.timings) {
                 formattedChunk.timings = data.timings;
-                if (data.timings.predicted_per_second) {
-                  formattedChunk.usage = formattedChunk.usage || {};
-                  formattedChunk.usage.completion_tps = data.timings.predicted_per_second;
-                  if (data.timings.predicted_n) formattedChunk.usage.completion_tokens = data.timings.predicted_n;
-                  if (data.timings.prompt_n) formattedChunk.usage.prompt_tokens = data.timings.prompt_n;
+              }
+              const mergedUsage = mergeUsageAndTimings(data.usage, data.timings);
+              if (mergedUsage) {
+                formattedChunk.usage = mergedUsage;
+                if (formattedChunk.usage.completion_tps === undefined) {
+                  const fallbackTps = computeFallbackCompletionTps({
+                    generationStartMs,
+                    completionTokens: formattedChunk.usage.completion_tokens,
+                    streamedChunkCount,
+                  });
+                  if (fallbackTps !== undefined) {
+                    formattedChunk.usage.completion_tps = fallbackTps;
+                  }
+                }
+                if (formattedChunk.usage.completion_tokens || formattedChunk.usage.completion_tps !== undefined) {
+                  sawUsageOrTimings = true;
                 }
               }
-              
+
               if (delta?.content) {
-                formattedChunk.candidates[0].content.parts.push({ text: delta.content });
+                const normalizedContent = thinkNormalizer.push(delta.content);
+                if (normalizedContent) {
+                  formattedChunk.candidates[0].content.parts.push({ text: normalizedContent });
+                }
               }
-              
-              const rawReasoning = delta?.reasoning_content || delta?.reasoning || delta?.thought;
+
               if (rawReasoning) {
                 formattedChunk.candidates[0].content.parts.push({ text: `<thought>${rawReasoning}</thought>` });
               }
-              
-              if (delta?.tool_calls) {
-                for (const tc of delta.tool_calls) {
-                  if (tc.function?.name) {
-                    if (activeToolCall) {
-                      yield { candidates: [{ content: { parts: [{ functionCall: { name: activeToolCall.name, args: JSON.parse(activeToolCall.arguments || '{}') } }] } }] };
-                    }
-                    activeToolCall = { name: tc.function.name, arguments: tc.function.arguments || '' };
-                  } else if (tc.function?.arguments && activeToolCall) {
-                    activeToolCall.arguments += tc.function.arguments;
-                  }
+
+              if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+                const displacedCalls = toolCallAccumulator.pushDeltas(delta.tool_calls);
+                if (displacedCalls.length > 0) {
+                  yield {
+                    candidates: [{ content: { parts: displacedCalls.map((fc) => ({ functionCall: fc })) } }],
+                  };
+                }
+                const snapshots = toolCallAccumulator.getSnapshots();
+                if (snapshots.length > 0) {
+                  formattedChunk.toolPreparingCalls = snapshots;
                 }
               }
 
-              if (formattedChunk.candidates[0].content.parts.length > 0 || formattedChunk.prompt_tokens || formattedChunk.usage || formattedChunk.timings) {
+              if (
+                formattedChunk.candidates[0].content.parts.length > 0 ||
+                formattedChunk.prompt_tokens ||
+                formattedChunk.prompt_processed !== undefined ||
+                formattedChunk.usage ||
+                formattedChunk.timings ||
+                formattedChunk.toolPreparingCalls
+              ) {
                 yield formattedChunk;
               }
 
-              if (['tool_calls', 'stop'].includes(data.choices?.[0]?.finish_reason) && activeToolCall) {
-                yield { candidates: [{ content: { parts: [{ functionCall: { name: activeToolCall.name, args: JSON.parse(activeToolCall.arguments || '{}') } }] } }] };
-                activeToolCall = null;
+              if (choice?.finish_reason && ['tool_calls', 'stop', 'function_call', 'length'].includes(choice.finish_reason)) {
+                const flushedThink = thinkNormalizer.flush();
+                if (flushedThink) {
+                  yield { candidates: [{ content: { parts: [{ text: flushedThink }] } }] };
+                }
+                const completedCalls = toolCallAccumulator.flushAll();
+                if (completedCalls.length > 0) {
+                  yield {
+                    candidates: [{ content: { parts: completedCalls.map((fc) => ({ functionCall: fc })) } }],
+                  };
+                }
               }
 
             } catch (e) {}
@@ -3111,11 +3499,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         }
       }
 
-      if (activeToolCall) {
-        try {
-          yield { candidates: [{ content: { parts: [{ functionCall: { name: activeToolCall.name, args: JSON.parse(activeToolCall.arguments || '{}') } }] } }] };
-        } catch (e) {}
-      }
+      yield* flushPendingOutputs();
     } finally {
       this._activeHttpRequest = undefined;
     }
@@ -3271,6 +3655,13 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     }
     cleanedText = cleanedText.replace(qwenRegex, '').trim();
 
+    // --- PATTERN 2B: <tool_name>NAME</tool_name>{...} (e.g. Spark / custom XML tool templates) ---
+    const toolNameExtracted = extractToolNameCalls(cleanedText);
+    if (toolNameExtracted.calls.length > 0) {
+      toolCalls.push(...toolNameExtracted.calls);
+      cleanedText = toolNameExtracted.cleanedText;
+    }
+
     // --- PATTERN 3: Markdown ```tool_call or ```json tool calls ---
     const codeBlockRegex = /```(?:tool_call|json)\s*(\{[\s\S]*?"(?:name|action|tool)"\s*:\s*"[a-zA-Z0-9_]+"[\s\S]*?\})\s*```/gi;
     while ((match = codeBlockRegex.exec(cleanedText)) !== null) {
@@ -3296,13 +3687,15 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
 
     // --- PATTERN 5: Plain function call invocation (e.g. listDir(relativePath=".") or semanticSearch("query")) ---
     if (toolCalls.length === 0) {
-      const plainFuncRegex = /\b(listDir|viewFile|readFile|getChatHistory|semanticSearch|grepSearch|applyPatch|multiReplaceFileContent|createFile|deleteFile|submitPlan|editPlan|updatePlan|submitPlane|editPlane|updatePlane|runCommand|searchWeb|fetchWebPage|fetchUrl|readWebPage|scrapeWebPage|queryConstitution|updateConstitution|queryProjectMemory|queryGraph|querySemanticVector|readCoordination|updateCoordination|spawnSubAgent|deployToExovonCloud|openBrowserPreview|highlightBrowserElement|generateImage|getWorkspaceHash|sendTerminalInput|checkTerminalStatus|listAvailableTools)\s*\(([\s\S]*?)\)/gi;
+      const plainFuncRegex = /\b(listDir|viewFile|readFile|getChatHistory|semanticSearch|grepSearch|applyPatch|multiReplaceFileContent|createFile|deleteFile|submitPlan|editPlan|updatePlan|submitPlane|editPlane|updatePlane|runCommand|searchWeb|fetchWebPage|fetchUrl|readWebPage|scrapeWebPage|queryConstitution|updateConstitution|queryProjectMemory|queryGraph|querySemanticVector|readCoordination|updateCoordination|spawnSubAgent|deployToExovonCloud|openBrowserPreview|highlightBrowserElement|generateImage|getWorkspaceHash|sendTerminalInput|checkTerminalStatus|listAvailableTools|useSkill|readSkill|loadSkill|activateSkill)\s*\(([\s\S]*?)\)/gi;
       while ((match = plainFuncRegex.exec(cleanedText)) !== null) {
         const name = match[1];
         const argsStr = match[2].trim();
         if ((argsStr.startsWith('"') && argsStr.endsWith('"')) || (argsStr.startsWith("'") && argsStr.endsWith("'"))) {
           const rawVal = argsStr.slice(1, -1);
-          if (name === 'semanticSearch' || name === 'grepSearch' || name === 'searchWeb') {
+          if (name === 'useSkill' || name === 'readSkill' || name === 'loadSkill' || name === 'activateSkill') {
+            toolCalls.push({ name: 'useSkill', args: { name: rawVal } });
+          } else if (name === 'semanticSearch' || name === 'grepSearch' || name === 'searchWeb') {
             toolCalls.push({ name, args: { query: rawVal } });
           } else if (name === 'fetchWebPage' || name === 'fetchUrl' || name === 'readWebPage' || name === 'scrapeWebPage') {
             toolCalls.push({ name: 'fetchWebPage', args: { url: rawVal } });
@@ -3427,6 +3820,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     text = text.replace(/<\|?call:[a-zA-Z0-9_]+(?:\([\s\S]*?\)|\{[\s\S]*?\})\|?>/gi, '').trim();
     text = text.replace(/<\|?tool_call\|?>[\s\S]*?(?:<\|?tool_call\|?>|$)/gi, '').trim();
     text = text.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '').trim();
+    text = text.replace(/<tool_name>[\s\S]*?<\/tool_name>[\s\S]*/gi, '').trim();
     text = text.replace(/\[(?:TOOL_CALL:?|call:)[\s\S]*?\]/gi, '').trim();
 
     return { cleanText: text.trim(), thought: thought.trim() };

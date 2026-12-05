@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -18,6 +19,7 @@ import {
   cleanCompactedOutput,
   compactConversationWithLlm,
 } from '../ContextCompactionService';
+import { CompactionProgressEvent, streamOpenAiCompaction } from '../contextCompactionStream';
 import { resolveContextFilesContent } from '../ContextFileResolver';
 
 const tempDirs: string[] = [];
@@ -131,7 +133,112 @@ describe('ContextCompactionService', () => {
     expect(content).toContain('[Context File: notes.md]');
     expect(content).toContain('# Design Notes');
     expect(content).toContain(`[Context File: ${externalFile}]`);
-    expect(content).toContain('print("hello from outside workspace")');
+    expect(content).toContain(`print("hello from outside workspace")`);
     expect(content.match(/\[Context File: src\/My File\.ts\]/g)?.length).toBe(1);
+  });
+
+  it('extracts fallback timeline text items and skips in-progress compactContext placeholders', () => {
+    const formatted = formatMessagesForCompaction([
+      {
+        id: '1',
+        sender: 'user',
+        text: 'Inspect src/App.tsx',
+      },
+      {
+        id: '2',
+        sender: 'agent',
+        text: '',
+        timeline: [
+          { type: 'think', status: 'success', content: 'Thinking...' },
+          { type: 'text', status: 'success', content: 'Checked App.tsx and found state bug.' },
+          { type: 'tool', toolName: 'viewFile', status: 'success' },
+        ],
+      },
+      {
+        id: '3',
+        sender: 'agent',
+        text: '',
+        timeline: [
+          { type: 'think', status: 'running', content: '' },
+          { type: 'tool', toolName: 'compactContext', status: 'running' },
+        ],
+      },
+    ]);
+
+    expect(formatted.transcript).toContain('Checked App.tsx and found state bug.');
+    expect(formatted.transcript).not.toContain('compactContext(running)');
+  });
+
+  it('preserves reasoningSummary alongside clean compactedSummary and on empty-output failure', async () => {
+    const events: CompactionProgressEvent[] = [];
+    const res = await compactConversationWithLlm({
+      model: 'local:Qwen3.5-9B',
+      messages: [{ id: '1', sender: 'user', text: 'Fix bug in src/main.ts and run tests' }],
+      onProgress: (ev) => events.push(ev),
+      customLlmCall: async () => '<think>Reviewing modified files and test results.</think>\n## Active Goal\n- Fix src/main.ts',
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.reasoningSummary).toBe('Reviewing modified files and test results.');
+    expect(res.compactedSummary).toBe('## Active Goal\n- Fix src/main.ts');
+    expect(res.compactedSummary).not.toContain('<think>');
+    expect(events).toEqual([
+      { type: 'reasoning', text: 'Reviewing modified files and test results.' },
+      { type: 'output', text: '## Active Goal\n- Fix src/main.ts' },
+    ]);
+
+    const failRes = await compactConversationWithLlm({
+      model: 'local:Qwen3.5-9B',
+      messages: [{ id: '1', sender: 'user', text: 'Fix bug in src/main.ts' }],
+      customLlmCall: async () => '<think>Partial thought before token limit</think>',
+    });
+    expect(failRes.success).toBe(false);
+    expect(failRes.reasoningSummary).toBe('Partial thought before token limit');
+  });
+
+  it('streams OpenAI SSE delta.reasoning_content and <think> tags into ordered reasoning and output events', async () => {
+    const sseChunks = [
+      'data: ' + JSON.stringify({ choices: [{ delta: { reasoning_content: 'Channel thought. ' } }] }) + '\n\n',
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: '<thi' } }] }) + '\n\n',
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'nk>Inline thought.</thi' } }] }) + '\n\n',
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'nk>\n\n## Brief\n- Keep ' } }] }) + '\n\n',
+      'data: ' + JSON.stringify({ choices: [{ delta: { content: 'state intact.' } }] }) + '\n\n',
+      'data: [DONE]\n\n',
+    ];
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      for (const chunk of sseChunks) {
+        res.write(chunk);
+      }
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address() as { port: number };
+
+    try {
+      const events: CompactionProgressEvent[] = [];
+      const result = await streamOpenAiCompaction({
+        endpoint: {
+          isHttps: false,
+          hostname: '127.0.0.1',
+          port: address.port,
+          path: '/v1/chat/completions',
+          apiKey: 'local',
+          targetModel: 'Qwen3.5-9B',
+        },
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxTokens: 4096,
+        onProgress: (ev) => events.push(ev),
+      });
+
+      expect(result.reasoning).toBe('Channel thought. Inline thought.');
+      expect(result.output).toBe('## Brief\n- Keep state intact.');
+      expect(events.map((e) => e.type)).toEqual(['reasoning', 'reasoning', 'output', 'output']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -63,6 +63,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/system/install_sglang", post(install_sglang))
         .route("/v1/system/llama-version", get(crate::llama_updater::check_llama_update_handler))
         .route("/v1/system/llama-update", post(crate::llama_updater::install_llama_update_handler))
+        .route("/v1/system/runtimes", get(crate::runtime_api::list_runtimes_handler))
+        .route("/v1/system/runtimes/install", post(crate::runtime_api::install_runtime_handler))
+        .route("/v1/system/runtimes/select", post(crate::runtime_api::select_runtime_handler))
+        .route("/v1/system/runtimes/remove", post(crate::runtime_api::remove_runtime_handler))
+        .route("/v1/auth/keys", get(crate::api_auth::list_api_keys).post(crate::api_auth::create_api_key))
+        .route("/v1/auth/keys/{id}", axum::routing::delete(crate::api_auth::revoke_api_key))
+        .route("/v1/auth/keys/revoke", post(crate::api_auth::revoke_api_key_post))
+        .route("/v1/auth/toggle", post(crate::api_auth::toggle_auth))
+        .route("/v1/auth/status", get(crate::api_auth::auth_status))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
@@ -185,14 +194,18 @@ pub struct ModelInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub loaded: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_capabilities: Option<crate::reasoning::ReasoningCapabilities>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct LoadRequest {
     #[serde(alias = "modelId", alias = "model")]
     pub model_path: String,
@@ -252,6 +265,40 @@ pub struct LoadRequest {
     pub offload_to_cpu: Option<bool>,
     #[serde(default, alias = "diffusionFlashAttn", alias = "videoFlashAttn")]
     pub diffusion_flash_attn: Option<String>,
+    #[serde(default, alias = "cacheTypeK", alias = "cache_type_k")]
+    pub cache_type_k: Option<String>,
+    #[serde(default, alias = "cacheTypeV", alias = "cache_type_v")]
+    pub cache_type_v: Option<String>,
+    #[serde(default, alias = "kvQuant", alias = "kv_quant")]
+    pub kv_quant: Option<String>,
+    #[serde(default, alias = "runtimeId")]
+    pub runtime_id: Option<String>,
+    #[serde(default, alias = "tensorParallelSize", alias = "tp")]
+    pub tensor_parallel_size: Option<u32>,
+    #[serde(default, alias = "gpuMemoryUtilization", alias = "gpuMemUtil")]
+    pub gpu_memory_utilization: Option<f32>,
+    #[serde(default, alias = "lazyMode")]
+    pub lazy_mode: Option<String>,
+    #[serde(default, alias = "offloadPleToCpu")]
+    pub offload_ple_to_cpu: Option<bool>,
+    #[serde(default, alias = "plePath")]
+    pub ple_path: Option<String>,
+    #[serde(default, alias = "overrideTensor")]
+    pub override_tensor: Option<String>,
+    #[serde(default, alias = "speculativeType")]
+    pub speculative_type: Option<String>,
+    #[serde(default, alias = "specDraftNMax")]
+    pub spec_draft_n_max: Option<u32>,
+    #[serde(default, alias = "specDraftNMin")]
+    pub spec_draft_n_min: Option<u32>,
+    #[serde(default, alias = "lookupCachePath")]
+    pub lookup_cache_path: Option<String>,
+    #[serde(default, alias = "reasoningMode")]
+    pub reasoning_mode: Option<String>,
+    #[serde(default, alias = "reasoningEffort")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, alias = "reasoningBudget")]
+    pub reasoning_budget: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -327,6 +374,8 @@ struct HealthResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     ctx_size: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    active_reasoning_capabilities: Option<crate::reasoning::ReasoningCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     active_diffusion: Option<ActiveDiffusionConfigDto>,
     loading_model: Option<crate::LoadingProgressDto>,
 }
@@ -384,18 +433,264 @@ struct HardwareSummary {
 // Handlers
 // =============================================================================
 
+fn model_matches(active_path: &str, requested: &str) -> bool {
+    if active_path == requested {
+        return true;
+    }
+    let active_lower = active_path.to_lowercase();
+    let req_lower = requested.to_lowercase();
+    let req_clean = req_lower.trim_end_matches(".gguf");
+
+    if let Some(fname) = Path::new(active_path).file_name().and_then(|n| n.to_str()) {
+        let fname_lower = fname.to_lowercase();
+        let fname_clean = fname_lower.trim_end_matches(".gguf");
+        if fname_lower == req_lower || fname_clean == req_clean {
+            return true;
+        }
+        if fname_clean.contains(req_clean) || req_clean.contains(fname_clean) {
+            return true;
+        }
+    }
+
+    active_lower.contains(req_clean)
+}
+
+fn find_matching_local_model(models_dir: &str, requested: &str) -> Option<String> {
+    let req_lower = requested.to_lowercase();
+    let req_clean = req_lower.trim_end_matches(".gguf");
+    let available = models::list_local_models(models_dir);
+
+    // 1. Exact path or relative path match
+    for m in &available {
+        if m.path == requested || m.relative_path.as_deref() == Some(requested) {
+            return Some(m.path.clone());
+        }
+    }
+    // 2. Exact name or clean name match
+    for m in &available {
+        let name_lower = m.name.to_lowercase();
+        let name_clean = name_lower.trim_end_matches(".gguf");
+        if name_lower == req_lower || name_clean == req_clean {
+            return Some(m.path.clone());
+        }
+    }
+    // 3. Substring match
+    for m in &available {
+        let name_lower = m.name.to_lowercase();
+        let name_clean = name_lower.trim_end_matches(".gguf");
+        if name_clean.contains(req_clean) || req_clean.contains(name_clean) {
+            return Some(m.path.clone());
+        }
+    }
+    None
+}
+
+fn load_saved_model_preference(model_file: &str) -> Option<serde_json::Value> {
+    let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok())?;
+    let pref_path = Path::new(&home).join(".exovon").join("model_preferences.json");
+    if pref_path.exists() {
+        if let Ok(content) = std::fs::read_to_string(&pref_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(obj) = val.as_object() {
+                    if let Some(p) = obj.get(model_file) {
+                        return Some(p.clone());
+                    }
+                    if let Some(base) = Path::new(model_file).file_name().and_then(|n| n.to_str()) {
+                        if let Some(p) = obj.get(base) {
+                            return Some(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_load_request_for_model(path: &str) -> LoadRequest {
+    let fname = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+    let pref = load_saved_model_preference(fname);
+
+    let ctx_size = pref.as_ref()
+        .and_then(|p| p.get("ctxSize"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or_else(default_ctx);
+
+    let n_gpu_layers = pref.as_ref()
+        .and_then(|p| p.get("nGPULayers"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32)
+        .unwrap_or(-1);
+
+    let n_threads = pref.as_ref()
+        .and_then(|p| p.get("nThreads"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or_else(default_zero);
+
+    let n_batch = pref.as_ref()
+        .and_then(|p| p.get("nBatch"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or_else(default_batch);
+
+    let n_ubatch = pref.as_ref()
+        .and_then(|p| p.get("nUbatch"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or_else(default_ubatch);
+
+    let flash_attn = pref.as_ref()
+        .and_then(|p| p.get("flashAttn"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let use_mmap = pref.as_ref()
+        .and_then(|p| p.get("useMmap"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let offload_context_to_cpu = pref.as_ref()
+        .and_then(|p| p.get("offloadContextToCpu"))
+        .and_then(|v| v.as_bool());
+
+    let no_kv_offload = pref.as_ref()
+        .and_then(|p| p.get("noKvOffload"))
+        .and_then(|v| v.as_bool());
+
+    let runtime_id = pref.as_ref()
+        .and_then(|p| p.get("runtimeId").or_else(|| p.get("runtime_id")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let tensor_parallel_size = pref.as_ref()
+        .and_then(|p| p.get("tensorParallelSize").or_else(|| p.get("tensor_parallel_size")))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    let gpu_memory_utilization = pref.as_ref()
+        .and_then(|p| p.get("gpuMemoryUtilization").or_else(|| p.get("gpu_memory_utilization")))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+
+    let lazy_mode = pref.as_ref()
+        .and_then(|p| p.get("lazyMode").or_else(|| p.get("lazy_mode")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let offload_ple_to_cpu = pref.as_ref()
+        .and_then(|p| p.get("offloadPleToCpu").or_else(|| p.get("offload_ple_to_cpu")))
+        .and_then(|v| v.as_bool());
+
+    let ple_path = pref.as_ref()
+        .and_then(|p| p.get("plePath").or_else(|| p.get("ple_path")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let override_tensor = pref.as_ref()
+        .and_then(|p| p.get("overrideTensor").or_else(|| p.get("override_tensor")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let speculative_type = pref.as_ref()
+        .and_then(|p| p.get("speculativeType").or_else(|| p.get("speculative_type")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let spec_draft_n_max = pref.as_ref()
+        .and_then(|p| p.get("specDraftNMax").or_else(|| p.get("spec_draft_n_max")))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    let spec_draft_n_min = pref.as_ref()
+        .and_then(|p| p.get("specDraftNMin").or_else(|| p.get("spec_draft_n_min")))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+
+    let lookup_cache_path = pref.as_ref()
+        .and_then(|p| p.get("lookupCachePath").or_else(|| p.get("lookup_cache_path")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let reasoning_mode = pref.as_ref()
+        .and_then(|p| p.get("reasoningMode").or_else(|| p.get("reasoning_mode")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let reasoning_effort = pref.as_ref()
+        .and_then(|p| p.get("reasoningEffort").or_else(|| p.get("reasoning_effort")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let reasoning_budget = pref.as_ref()
+        .and_then(|p| p.get("reasoningBudget").or_else(|| p.get("reasoning_budget")))
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+
+    LoadRequest {
+        model_path: path.to_string(),
+        ctx_size,
+        n_gpu_layers,
+        n_threads,
+        n_batch,
+        n_ubatch,
+        use_mmap,
+        flash_attn,
+        offload_context_to_cpu,
+        no_kv_offload,
+        runtime_id,
+        tensor_parallel_size,
+        gpu_memory_utilization,
+        lazy_mode,
+        offload_ple_to_cpu,
+        ple_path,
+        override_tensor,
+        speculative_type,
+        spec_draft_n_max,
+        spec_draft_n_min,
+        lookup_cache_path,
+        reasoning_mode,
+        reasoning_effort,
+        reasoning_budget,
+        ..Default::default()
+    }
+}
+
 /// POST /v1/chat/completions — OpenAI-compatible streaming inference
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     req_body: axum::body::Bytes,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    // 1. Verify authentication (Bearer token)
+    crate::api_auth::verify_auth(&state, &headers).await?;
+
     let req: ChatCompletionRequest = serde_json::from_slice(&req_body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)))?;
+
+    // 2. Dynamic Model Resolution: Auto-swap model if caller requested a different one
+    if let Some(ref requested_model) = req.model {
+        let req_clean = requested_model.trim();
+        if !req_clean.is_empty() && req_clean != "default" {
+            let active_str_opt = state.active_model.read().await.clone();
+            let is_matched = active_str_opt.as_deref().map(|act| model_matches(act, req_clean)).unwrap_or(false);
+            if !is_matched {
+                if let Some(target_path) = find_matching_local_model(&state.models_dir, req_clean) {
+                    tracing::info!("🔄 Dynamic model switch requested: '{}' -> '{}'", req_clean, target_path);
+                    let load_req = build_load_request_for_model(&target_path);
+                    if let Err(e) = load_model_internal(&state, load_req).await {
+                        tracing::warn!("Failed auto-swapping model for '{}': {:?}", req_clean, e);
+                    }
+                }
+            }
+        }
+    }
 
     let engine_guard = state.engine.read().await;
     let engine = engine_guard
         .as_ref()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "No model loaded. POST /v1/models/load first.".to_string()))?;
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "No model loaded. Please load a model or specify a valid local model name in request.".to_string()))?;
 
     match engine {
         crate::ActiveEngine::Llama(llama_engine) => {
@@ -489,62 +784,80 @@ async fn chat_completions(
             Ok(Sse::new(stream).into_response())
         }
         crate::ActiveEngine::LlamaServer(server_engine) => {
-            let server_port = server_engine.port;
+            let server_url = format!("http://127.0.0.1:{}/v1/chat/completions", server_engine.port);
             drop(engine_guard);
-
-            let client = reqwest::Client::new();
-            let server_url = format!("http://127.0.0.1:{}/v1/chat/completions", server_port);
-            
-            let server_res = client
-                .post(&server_url)
-                .header("Content-Type", "application/json")
-                .body(req_body.to_vec())
-                .send()
+            let caps = state
+                .active_runtime_caps
+                .read()
                 .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to reach llama-server: {}", e)))?;
-
-            let mut response_builder = axum::response::Response::builder()
-                .status(server_res.status());
-            
-            for (k, v) in server_res.headers() {
-                response_builder = response_builder.header(k, v);
-            }
-
-            let stream = server_res.bytes_stream();
-            let body = axum::body::Body::from_stream(stream);
-            
-            Ok(response_builder.body(body).unwrap())
+                .clone()
+                .unwrap_or_else(crate::runtime_types::RuntimeCapabilities::llama_cpp);
+            let payload = crate::runtime_process::sanitize_chat_completion_payload(&req_body, &caps, None);
+            proxy_json_chat_completion(&server_url, payload, "llama-server").await
         }
         crate::ActiveEngine::Sglang(sglang_engine) => {
-            let sglang_port = sglang_engine.port;
+            let sglang_url = format!("http://127.0.0.1:{}/v1/chat/completions", sglang_engine.port);
             drop(engine_guard);
-
-            // Proxy the raw JSON request to SGLang
-            let client = reqwest::Client::new();
-            let sglang_url = format!("http://127.0.0.1:{}/v1/chat/completions", sglang_port);
-            
-            let sglang_res = client
-                .post(&sglang_url)
-                .header("Content-Type", "application/json")
-                .body(req_body.to_vec())
-                .send()
+            let caps = crate::runtime_types::RuntimeCapabilities::vllm_or_sglang();
+            let payload = crate::runtime_process::sanitize_chat_completion_payload(&req_body, &caps, None);
+            proxy_json_chat_completion(&sglang_url, payload, "SGLang").await
+        }
+        crate::ActiveEngine::RuntimeProcess(rp) => {
+            let target_url = format!("http://127.0.0.1:{}/v1/chat/completions", rp.port);
+            let rt_label = rp.runtime_id.clone();
+            drop(engine_guard);
+            let caps = state
+                .active_runtime_caps
+                .read()
                 .await
-                .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to reach SGLang: {}", e)))?;
-
-            // Stream the response back to the client
-            let mut response_builder = axum::response::Response::builder()
-                .status(sglang_res.status());
-            
-            for (k, v) in sglang_res.headers() {
-                response_builder = response_builder.header(k, v);
-            }
-
-            let stream = sglang_res.bytes_stream();
-            let body = axum::body::Body::from_stream(stream);
-            
-            Ok(response_builder.body(body).unwrap())
+                .clone()
+                .unwrap_or_else(crate::runtime_types::RuntimeCapabilities::vllm_or_sglang);
+            let payload = crate::runtime_process::sanitize_chat_completion_payload(&req_body, &caps, None);
+            proxy_json_chat_completion(&target_url, payload, &rt_label).await
+        }
+        crate::ActiveEngine::ExternalProxy(ext) => {
+            let target_url = ext.completions_url();
+            let model_override = ext.model_name.clone();
+            let rt_label = ext.runtime_id.clone();
+            drop(engine_guard);
+            let caps = state
+                .active_runtime_caps
+                .read()
+                .await
+                .clone()
+                .unwrap_or_else(crate::runtime_types::RuntimeCapabilities::external_openai);
+            let payload = crate::runtime_process::sanitize_chat_completion_payload(
+                &req_body,
+                &caps,
+                Some(&model_override),
+            );
+            proxy_json_chat_completion(&target_url, payload, &rt_label).await
         }
     }
+}
+
+async fn proxy_json_chat_completion(
+    target_url: &str,
+    payload: Vec<u8>,
+    runtime_label: &str,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let client = reqwest::Client::new();
+    let res = client
+        .post(target_url)
+        .header("Content-Type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed to reach {}: {}", runtime_label, e)))?;
+
+    let mut response_builder = axum::response::Response::builder().status(res.status());
+    for (k, v) in res.headers() {
+        response_builder = response_builder.header(k, v);
+    }
+
+    let stream = res.bytes_stream();
+    let body = axum::body::Body::from_stream(stream);
+    Ok(response_builder.body(body).unwrap())
 }
 
 /// GET /v1/models — List all local models + active model
@@ -583,9 +896,11 @@ async fn list_models(
                 total_layers: m.total_layers,
                 architecture: Some(m.architecture),
                 quantization: Some(m.quantization),
+                format: m.format,
                 loaded: Some(is_loaded),
                 name: Some(m.name),
                 model_family: Some(models::model_family_as_str(&m.model_family).to_string()),
+                reasoning_capabilities: m.reasoning_capabilities,
             }
         })
         .collect();
@@ -774,6 +1089,15 @@ async fn load_model(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoadRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let res = load_model_internal(&state, req).await?;
+    Ok(Json(res))
+}
+
+/// Internal implementation of model loading, callable by both POST /v1/models/load and chat_completions auto-swap
+pub async fn load_model_internal(
+    state: &Arc<AppState>,
+    req: LoadRequest,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     // Unload existing model first
     {
         let mut engine = state.engine.write().await;
@@ -782,24 +1106,74 @@ async fn load_model(
                 crate::ActiveEngine::Llama(l) => l.unload(),
                 crate::ActiveEngine::LlamaServer(s) => s.unload().await,
                 crate::ActiveEngine::Sglang(s) => s.unload().await,
+                crate::ActiveEngine::RuntimeProcess(rp) => rp.unload().await,
+                crate::ActiveEngine::ExternalProxy(_) => {}
             }
         }
         *engine = None;
     }
+    *state.active_runtime_id.write().await = None;
+    *state.active_runtime_caps.write().await = None;
 
     let _loading_guard = LoadingResetGuard(Arc::clone(&state.loading_model));
-    set_loading_stage(&state.loading_model, &req.model_path, 5, "Resolving model file...").await;
+    set_loading_stage(&state.loading_model, &req.model_path, 5, "Resolving runtime & model...").await;
 
     let hw = hardware::detect();
-    let mut use_sglang = false;
-
-    if let Some(pref) = &req.backend_preference {
-        if pref.to_lowercase() == "sglang" {
-            if hw.has_nvidia {
-                use_sglang = true;
+    let registry = crate::runtime_types::RuntimeRegistry::load();
+    let requested_rt = req
+        .runtime_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::runtime_paths::normalize_runtime_id);
+    let pref_rt = req
+        .backend_preference
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|p| {
+            let norm = crate::runtime_paths::normalize_runtime_id(p);
+            if matches!(
+                norm.as_str(),
+                "sglang" | "vllm" | "prismml-llama" | "ik-llama" | "ollama" | "lmstudio"
+            ) {
+                Some(norm)
             } else {
-                tracing::warn!("SGLang requested but no NVIDIA GPU detected. Falling back to llama.cpp");
+                None
             }
+        });
+    let effective_rt_id = requested_rt
+        .clone()
+        .or(pref_rt)
+        .unwrap_or_else(|| crate::runtime_paths::normalize_runtime_id(&registry.default_runtime_id));
+    let rt_entry = crate::runtime_catalog::resolve_runtime_entry_sync(&effective_rt_id, &registry);
+
+    // Handle external OpenAI endpoints (Ollama, LM Studio, custom URL) without requiring local files
+    if let Some(ref entry) = rt_entry {
+        if entry.source_type == "external_url" {
+            let endpoint_url = entry
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| entry.repo_or_url.clone());
+            let model_name = req.model_path.trim().to_string();
+            let proxy = crate::runtime_process::ExternalEndpointEngine {
+                runtime_id: effective_rt_id.clone(),
+                endpoint_url,
+                model_name: model_name.clone(),
+            };
+            {
+                let mut state_engine = state.engine.write().await;
+                *state_engine = Some(crate::ActiveEngine::ExternalProxy(proxy));
+            }
+            *state.active_model.write().await = Some(model_name.clone());
+            *state.active_runtime_id.write().await = Some(effective_rt_id.clone());
+            *state.active_runtime_caps.write().await = Some(entry.capabilities.clone());
+            set_loading_stage(&state.loading_model, &req.model_path, 100, "Model ready").await;
+            return Ok(serde_json::json!({
+                "status": "loaded",
+                "model": model_name,
+                "runtime_id": effective_rt_id,
+            }));
         }
     }
 
@@ -834,7 +1208,24 @@ async fn load_model(
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| resolved_path.clone());
     let resolved_for_meta = resolved.clone();
+    let models_root_for_meta = PathBuf::from(&state.models_dir);
     let (detected_modality, _detected_role, detected_family) = tokio::task::spawn_blocking(move || {
+        if resolved_for_meta.is_dir() {
+            if let Some(hf) = crate::models_hf::detect_hf_model_directory(
+                &models_root_for_meta,
+                &resolved_for_meta,
+                &std::collections::HashMap::new(),
+            ) {
+                return (
+                    hf.modality.unwrap_or_else(|| "llm".to_string()),
+                    hf.component_role,
+                    hf.model_family,
+                );
+            }
+            if resolved_for_meta.join("model_index.json").is_file() {
+                return ("image".to_string(), None, models::ModelFamily::DiffusionFlow);
+            }
+        }
         let meta = if resolved_for_meta.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
             models::inspect_gguf_metadata(&resolved_for_meta)
         } else {
@@ -922,12 +1313,12 @@ async fn load_model(
         }
         set_loading_stage(&state.loading_model, &req.model_path, 100, "Model ready").await;
         tracing::info!("🎨 Active {} model configured: {}", effective_modality, resolved_path);
-        return Ok(Json(serde_json::json!({
+        return Ok(serde_json::json!({
             "status": "loaded",
             "model": model_name,
             "model_family": "diffusion_flow",
             "modality": effective_modality
-        })));
+        }));
     }
 
     let is_component = req.model_family.as_deref() == Some("pipeline_component")
@@ -940,50 +1331,143 @@ async fn load_model(
             let mut active = state.active_model.write().await;
             *active = Some(resolved_path.clone());
         }
-        return Ok(Json(serde_json::json!({
+        return Ok(serde_json::json!({
             "status": "loaded",
             "model": model_name,
             "model_family": "pipeline_component",
             "modality": "component"
-        })));
+        }));
     }
 
-    let (name, new_engine) = if use_sglang {
-        set_loading_stage(&state.loading_model, &req.model_path, 20, "Starting SGLang runtime server...").await;
-        let sglang_engine = crate::sglang::SglangEngine::load(&resolved_path, 47991)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        set_loading_stage(&state.loading_model, &req.model_path, 100, "Model ready").await;
-        let name = sglang_engine.model_name.clone();
-        (name, crate::ActiveEngine::Sglang(sglang_engine))
+    let is_python_runtime = effective_rt_id == "vllm"
+        || (effective_rt_id == "sglang" && (hw.has_nvidia || requested_rt.is_some()));
+
+    if effective_rt_id == "sglang" && !hw.has_nvidia && requested_rt.is_none() {
+        tracing::warn!("SGLang requested but no NVIDIA GPU detected. Falling back to llama.cpp");
+    }
+
+    let active_caps = rt_entry
+        .as_ref()
+        .map(|e| e.capabilities.clone())
+        .unwrap_or_else(crate::runtime_types::RuntimeCapabilities::llama_cpp);
+
+    let (name, new_engine) = if is_python_runtime {
+        let port = if effective_rt_id == "vllm" { 47992 } else { 47991 };
+        set_loading_stage(
+            &state.loading_model,
+            &req.model_path,
+            15,
+            &format!("Starting {} runtime server...", effective_rt_id),
+        )
+        .await;
+        let proc_engine = crate::runtime_process::ManagedPythonServer::load(
+            &effective_rt_id,
+            &resolved_path,
+            port,
+            req.ctx_size,
+            req.tensor_parallel_size,
+            req.gpu_memory_utilization,
+            Some((Arc::clone(&state.loading_model), req.model_path.clone())),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let name = proc_engine.model_name.clone();
+        (name, crate::ActiveEngine::RuntimeProcess(proc_engine))
     } else {
+        let binary_override = rt_entry
+            .as_ref()
+            .and_then(|e| e.binary_path.as_ref())
+            .map(PathBuf::from);
+        if effective_rt_id != "llama-cpp" && binary_override.is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Runtime '{}' is not installed. Please install it from Settings -> Inference Runtimes.",
+                    effective_rt_id
+                ),
+            ));
+        }
+
         let use_server = if let Some(pref) = &req.backend_preference {
             let p = pref.to_lowercase();
-            if p == "legacy" || p == "internal" {
+            if (p == "legacy" || p == "internal") && effective_rt_id == "llama-cpp" && requested_rt.is_none() {
                 false
             } else {
-                crate::llama_server::LlamaServerEngine::is_available()
+                binary_override.is_some() || crate::llama_server::LlamaServerEngine::is_available()
             }
         } else {
-            crate::llama_server::LlamaServerEngine::is_available()
+            binary_override.is_some() || crate::llama_server::LlamaServerEngine::is_available()
         };
 
         let no_kv_offload = req.offload_context_to_cpu.unwrap_or_else(|| req.no_kv_offload.unwrap_or(false));
+        let ctk = req.cache_type_k.clone().or_else(|| req.kv_quant.clone());
+        let ctv = req.cache_type_v.clone().or_else(|| req.kv_quant.clone());
+        let inspected_meta = if resolved.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("gguf")).unwrap_or(false) {
+            Some(models::inspect_gguf_metadata(&resolved))
+        } else {
+            None
+        };
+        let detected_total_layers = inspected_meta.as_ref().and_then(|m| m.total_layers);
+        let reasoning_caps = inspected_meta.as_ref().and_then(|m| m.reasoning_capabilities.as_ref());
+        let (clamped_reasoning_mode, clamped_reasoning_effort) = crate::reasoning::clamp_load_reasoning_args(
+            reasoning_caps,
+            req.reasoning_mode.clone(),
+            req.reasoning_effort.clone(),
+        );
+        let n_gpu_layers = if req.n_gpu_layers < 0 || req.n_gpu_layers >= 999 {
+            -1
+        } else if let Some(total) = detected_total_layers {
+            if total > 0 && req.n_gpu_layers as u32 >= total.saturating_sub(1) {
+                tracing::info!("Auto-promoting n_gpu_layers {} to -1 (Full GPU) for {}-layer model to avoid slow CPU split", req.n_gpu_layers, total);
+                -1
+            } else {
+                req.n_gpu_layers
+            }
+        } else {
+            req.n_gpu_layers
+        };
 
         if use_server {
-            tracing::info!("Using modern llama-server for model: {} (no_kv_offload={})", resolved_path, no_kv_offload);
+            tracing::info!("Using {} ({:?}) for model: {} (no_kv_offload={})", effective_rt_id, binary_override, resolved_path, no_kv_offload);
             set_loading_stage(&state.loading_model, &req.model_path, 8, "Spawning llama-server process...").await;
-            let server_engine = crate::llama_server::LlamaServerEngine::load(
-                &resolved_path,
-                47995,
-                req.ctx_size,
-                req.n_gpu_layers,
-                req.n_threads,
-                req.n_batch,
-                req.n_ubatch,
-                req.flash_attn,
-                req.use_mmap,
+            let resolved_ple = req.ple_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|p| {
+                let pb = Path::new(p);
+                if pb.is_absolute() {
+                    p.to_string()
+                } else {
+                    resolve_model_path_in_workspace(&state.models_dir, p, &["components/ple", "llm"])
+                        .to_string_lossy()
+                        .to_string()
+                }
+            });
+            let llama_opts = crate::llama_args::LlamaLoadOptions {
+                model_path: resolved_path.clone(),
+                port: 47995,
+                ctx_size: req.ctx_size,
+                n_gpu_layers,
+                n_threads: req.n_threads,
+                n_batch: req.n_batch,
+                n_ubatch: req.n_ubatch,
+                flash_attn: req.flash_attn,
+                use_mmap: req.use_mmap,
                 no_kv_offload,
+                cache_type_k: ctk.clone(),
+                cache_type_v: ctv.clone(),
+                lazy_mode: req.lazy_mode.clone(),
+                offload_ple_to_cpu: req.offload_ple_to_cpu,
+                ple_path: resolved_ple,
+                override_tensor: req.override_tensor.clone(),
+                speculative_type: req.speculative_type.clone(),
+                spec_draft_n_max: req.spec_draft_n_max,
+                spec_draft_n_min: req.spec_draft_n_min,
+                lookup_cache_path: req.lookup_cache_path.clone(),
+                reasoning_mode: clamped_reasoning_mode,
+                reasoning_effort: clamped_reasoning_effort,
+                reasoning_budget: req.reasoning_budget,
+            };
+            let server_engine = crate::llama_server::LlamaServerEngine::load_with_options(
+                binary_override,
+                llama_opts,
                 Some((Arc::clone(&state.loading_model), req.model_path.clone())),
             )
             .await
@@ -994,13 +1478,15 @@ async fn load_model(
             let config = EngineConfig {
                 model_path: resolved_path.clone(),
                 ctx_size: req.ctx_size,
-                n_gpu_layers: req.n_gpu_layers,
+                n_gpu_layers,
                 n_threads: req.n_threads,
                 n_batch: req.n_batch,
                 n_ubatch: req.n_ubatch,
                 use_mmap: req.use_mmap,
                 flash_attn: req.flash_attn,
                 no_kv_offload,
+                cache_type_k: ctk.clone(),
+                cache_type_v: ctv.clone(),
                 ..Default::default()
             };
 
@@ -1019,13 +1505,15 @@ async fn load_model(
                         &resolved_path,
                         47995,
                         req.ctx_size,
-                        req.n_gpu_layers,
+                        n_gpu_layers,
                         req.n_threads,
                         req.n_batch,
                         req.n_ubatch,
                         req.flash_attn,
                         req.use_mmap,
                         no_kv_offload,
+                        ctk,
+                        ctv,
                         Some((Arc::clone(&state.loading_model), req.model_path.clone())),
                     )
                     .await
@@ -1045,11 +1533,14 @@ async fn load_model(
         let mut active = state.active_model.write().await;
         *active = Some(resolved_path);
     }
+    *state.active_runtime_id.write().await = Some(effective_rt_id.clone());
+    *state.active_runtime_caps.write().await = Some(active_caps);
 
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "status": "loaded",
         "model": name,
-    })))
+        "runtime_id": effective_rt_id,
+    }))
 }
 
 /// POST /v1/models/unload — Free the model from memory
@@ -1062,12 +1553,16 @@ async fn unload_model(
             crate::ActiveEngine::Llama(l) => l.unload(),
             crate::ActiveEngine::LlamaServer(s) => s.unload().await,
             crate::ActiveEngine::Sglang(s) => s.unload().await,
+            crate::ActiveEngine::RuntimeProcess(rp) => rp.unload().await,
+            crate::ActiveEngine::ExternalProxy(_) => {}
         }
     }
     *engine = None;
 
     let mut active = state.active_model.write().await;
     *active = None;
+    *state.active_runtime_id.write().await = None;
+    *state.active_runtime_caps.write().await = None;
 
     {
         let mut diff = state.active_diffusion.write().await;
@@ -1152,7 +1647,57 @@ async fn download_model(
         }
     }
 
-    // Cache the download URL for pause/retry support
+    spawn_single_download_task(&state, url.clone(), route.clone(), hf_token.clone(), use_mirror).await;
+
+    // If downloading shard 1 of a split GGUF (-00001-of-0000N.gguf), queue sibling parts 2..=N
+    let mut queued_siblings = Vec::new();
+    for (sib_url, sib_name) in crate::models_splits::expand_hf_split_siblings(&url, &filename) {
+        let already_active = state
+            .active_downloads
+            .read()
+            .await
+            .get(&sib_name)
+            .map(|d| d.status == "downloading" || d.status == "starting")
+            .unwrap_or(false);
+        if already_active {
+            continue;
+        }
+        let sib_rel = models::build_relative_path(&route.modality, route.component_role.as_deref(), &sib_name);
+        let sib_dest = PathBuf::from(&state.models_dir).join(&sib_rel);
+        let sib_aria2 = PathBuf::from(format!("{}.aria2", sib_dest.display()));
+        if sib_dest.exists() && !sib_aria2.exists() {
+            continue;
+        }
+        let sib_route = models::DownloadRoutePlan {
+            filename: sib_name.clone(),
+            relative_path: sib_rel,
+            modality: route.modality.clone(),
+            component_role: route.component_role.clone(),
+            family: route.family.clone(),
+            repo_id: route.repo_id.clone(),
+            explicit_override: route.explicit_override,
+        };
+        spawn_single_download_task(&state, sib_url, sib_route, hf_token.clone(), use_mirror).await;
+        queued_siblings.push(sib_name);
+    }
+
+    Ok(Json(serde_json::json!({
+        "status": "started",
+        "filename": filename,
+        "relative_path": route.relative_path,
+        "modality": route.modality,
+        "queued_siblings": queued_siblings,
+    })))
+}
+
+async fn spawn_single_download_task(
+    state: &Arc<AppState>,
+    url: String,
+    route: models::DownloadRoutePlan,
+    hf_token: Option<String>,
+    use_mirror: bool,
+) {
+    let filename = route.filename.clone();
     state.download_urls.write().await.insert(filename.clone(), url.clone());
 
     let initial_progress = crate::models::DownloadProgress {
@@ -1169,14 +1714,11 @@ async fn download_model(
         modality: Some(route.modality.clone()),
     };
 
-    // Immediately insert initial "starting" progress so the client sees it right away
     state.active_downloads.write().await.insert(filename.clone(), initial_progress.clone());
-
     let (tx, mut rx) = tokio::sync::watch::channel(initial_progress);
 
-    let state_clone = Arc::clone(&state);
+    let state_clone = Arc::clone(state);
     let filename_clone = filename.clone();
-
     tokio::spawn(async move {
         while rx.changed().await.is_ok() {
             let progress = rx.borrow().clone();
@@ -1186,17 +1728,16 @@ async fn download_model(
 
     let models_dir = state.models_dir.clone();
     let filename_for_task = filename.clone();
-    let state_clone2 = Arc::clone(&state);
+    let state_clone2 = Arc::clone(state);
     let url_for_task = url.clone();
     let route_for_task = route.clone();
 
-    let hf_token_for_task = hf_token.clone();
     let task = tokio::spawn(async move {
         match models::download_model(
             &url,
             &models_dir,
             &route_for_task,
-            hf_token_for_task.as_deref(),
+            hf_token.as_deref(),
             use_mirror,
             Some(tx),
         )
@@ -1236,14 +1777,7 @@ async fn download_model(
         }
     });
 
-    state.download_tasks.write().await.insert(filename.clone(), task.abort_handle());
-
-    Ok(Json(serde_json::json!({
-        "status": "started",
-        "filename": filename,
-        "relative_path": route.relative_path,
-        "modality": route.modality,
-    })))
+    state.download_tasks.write().await.insert(filename, task.abort_handle());
 }
 
 #[derive(Debug, Deserialize)]
@@ -1283,16 +1817,24 @@ async fn control_download(
         }
         "retry" | "resume" => {
             let manifest = models::load_manifest(&state.models_dir);
-            let manifest_rec = manifest
+            let direct_rec = manifest
                 .get(&filename)
                 .or_else(|| manifest.get(&raw_filename));
+            let sibling_derived = if direct_rec.is_none() {
+                crate::models_splits::resolve_split_sibling_record(&manifest, &filename)
+            } else {
+                None
+            };
+            let manifest_rec = direct_rec.or_else(|| sibling_derived.as_ref().map(|(_, r)| *r));
 
             let mut url_opt = req.url.clone();
             if url_opt.is_none() {
                 url_opt = state.download_urls.read().await.get(&filename).cloned();
             }
             if url_opt.is_none() {
-                if let Some(rec) = manifest_rec {
+                if let Some((derived_url, _)) = &sibling_derived {
+                    url_opt = Some(derived_url.clone());
+                } else if let Some(rec) = manifest_rec {
                     url_opt = Some(rec.url.clone());
                 }
             }
@@ -1319,9 +1861,14 @@ async fn control_download(
                             } else {
                                 None
                             };
+                            let target_rel = if direct_rec.is_some() {
+                                rp.clone()
+                            } else {
+                                models::build_relative_path(mod_str, role.as_deref(), &filename)
+                            };
                             models::DownloadRoutePlan {
                                 filename: filename.clone(),
-                                relative_path: rp.clone(),
+                                relative_path: target_rel,
                                 modality: mod_str.clone(),
                                 component_role: role,
                                 family: fam,
@@ -1483,13 +2030,28 @@ async fn control_download(
     }
 }
 
-/// GET /v1/models/downloads — Get active downloads
+/// GET /v1/models/downloads — Get active and paused/resumable downloads
 async fn active_downloads(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
-    let downloads = state.active_downloads.read().await;
-    let mut list: Vec<_> = downloads.values().cloned().collect();
-    // Sort so the UI is stable
+    let mut merged: std::collections::HashMap<String, crate::models::DownloadProgress> = {
+        let downloads = state.active_downloads.read().await;
+        downloads.clone()
+    };
+
+    let models_dir = state.models_dir.clone();
+    if let Ok(orphans) = tokio::task::spawn_blocking(move || {
+        let manifest = models::load_manifest(&models_dir);
+        crate::models_splits::discover_resumable_aria2_downloads(&models_dir, &manifest)
+    })
+    .await
+    {
+        for orphan in orphans {
+            merged.entry(orphan.model_name.clone()).or_insert(orphan);
+        }
+    }
+
+    let mut list: Vec<_> = merged.into_values().collect();
     list.sort_by(|a, b| a.model_name.cmp(&b.model_name));
     Json(serde_json::json!({ "downloads": list }))
 }
@@ -1540,6 +2102,7 @@ async fn health_check(
     let ctx_size = match engine_guard.as_ref() {
         Some(crate::ActiveEngine::Llama(l)) => Some(l.ctx_size),
         Some(crate::ActiveEngine::LlamaServer(s)) => Some(s.ctx_size),
+        Some(crate::ActiveEngine::RuntimeProcess(rp)) => Some(rp.ctx_size),
         _ => None,
     };
     drop(engine_guard);
@@ -1565,6 +2128,9 @@ async fn health_check(
     drop(diff_guard);
 
     let loading_model = state.loading_model.read().await.clone();
+    let active_reasoning_capabilities = active
+        .as_deref()
+        .and_then(|p| models::get_cached_reasoning_capabilities(std::path::Path::new(p)));
 
     Json(HealthResponse {
         status: "ok".to_string(),
@@ -1594,6 +2160,7 @@ async fn health_check(
                 .unwrap_or(p)
         }),
         ctx_size,
+        active_reasoning_capabilities,
         active_diffusion,
         loading_model,
     })
@@ -1719,5 +2286,35 @@ mod tests {
         let req: LoadRequest = serde_json::from_str(json).expect("LoadRequest should parse");
         assert!(!req.flash_attn);
         assert_eq!(req.diffusion_flash_attn.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn test_load_request_parses_runtime_id_tp_and_gpu_mem_util() {
+        let json = r#"{
+            "modelId": "llm/Qwen3-8B",
+            "runtimeId": "vllm",
+            "tensorParallelSize": 2,
+            "gpuMemoryUtilization": 0.9,
+            "lazyMode": "on",
+            "offloadPleToCpu": true,
+            "plePath": "components/ple/engram.gguf_file",
+            "overrideTensor": "per_layer_token_embd=CPU",
+            "speculativeType": "draft-mtp",
+            "specDraftNMax": 3,
+            "specDraftNMin": 0,
+            "lookupCachePath": "/tmp/lcd.bin"
+        }"#;
+        let req: LoadRequest = serde_json::from_str(json).expect("LoadRequest should parse");
+        assert_eq!(req.runtime_id.as_deref(), Some("vllm"));
+        assert_eq!(req.tensor_parallel_size, Some(2));
+        assert_eq!(req.gpu_memory_utilization, Some(0.9));
+        assert_eq!(req.lazy_mode.as_deref(), Some("on"));
+        assert_eq!(req.offload_ple_to_cpu, Some(true));
+        assert_eq!(req.ple_path.as_deref(), Some("components/ple/engram.gguf_file"));
+        assert_eq!(req.override_tensor.as_deref(), Some("per_layer_token_embd=CPU"));
+        assert_eq!(req.speculative_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(req.spec_draft_n_max, Some(3));
+        assert_eq!(req.spec_draft_n_min, Some(0));
+        assert_eq!(req.lookup_cache_path.as_deref(), Some("/tmp/lcd.bin"));
     }
 }

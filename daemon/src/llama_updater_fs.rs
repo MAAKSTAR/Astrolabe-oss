@@ -11,16 +11,28 @@ use crate::llama_server::LlamaServerEngine;
 use crate::llama_updater_match::parse_llama_build_number;
 
 pub fn probe_llama_server_version(bin_path: &Path) -> (Option<String>, Option<u64>) {
+    if let Some((raw, build)) = run_probe_flag(bin_path, "--version") {
+        return (Some(raw), build);
+    }
+    // Some llama.cpp forks exit non-zero on --version or only print info on --help / -v
+    if let Some((raw, build)) = run_probe_flag(bin_path, "-v") {
+        return (Some(raw), build);
+    }
+    if let Some((raw, build)) = run_probe_flag(bin_path, "--help") {
+        return (Some(raw), build);
+    }
+    (None, None)
+}
+
+fn run_probe_flag(bin_path: &Path, flag: &str) -> Option<(String, Option<u64>)> {
     let mut cmd = Command::new(bin_path);
-    cmd.arg("--version");
+    cmd.arg(flag);
     if let Some(parent) = bin_path.parent() {
         prepend_lib_path(&mut cmd, parent);
     }
-    let Ok(output) = cmd.output() else {
-        return (None, None);
-    };
+    let output = cmd.output().ok()?;
     if !output.status.success() {
-        return (None, None);
+        return None;
     }
     let combined = format!(
         "{}\n{}",
@@ -29,14 +41,18 @@ pub fn probe_llama_server_version(bin_path: &Path) -> (Option<String>, Option<u6
     );
     let raw = combined
         .lines()
-        .find(|line| line.to_ascii_lowercase().contains("version:"))
+        .find(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("version:") || l.contains("prism") || l.contains("build ")
+        })
         .or_else(|| combined.lines().find(|line| !line.trim().is_empty()))
-        .map(|s| s.trim().to_string());
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "installed (ok)".to_string());
     let build = parse_llama_build_number(&combined);
-    (raw, build)
+    Some((raw, build))
 }
 
-fn prepend_lib_path(cmd: &mut Command, dir: &Path) {
+pub(crate) fn prepend_lib_path(cmd: &mut Command, dir: &Path) {
     #[cfg(target_os = "linux")]
     let var = "LD_LIBRARY_PATH";
     #[cfg(target_os = "macos")]
@@ -58,18 +74,39 @@ pub fn extract_and_find_bin_dir(archive: &Path, stage_dir: &Path) -> Result<Path
     let unpack_dir = stage_dir.join("unpacked");
     fs::create_dir_all(&unpack_dir).map_err(|e| format!("Create unpack dir failed: {}", e))?;
 
-    let mut cmd = Command::new("tar");
-    if archive.to_string_lossy().ends_with(".zip") {
-        cmd.arg("-xf");
+    let archive_str = archive.to_string_lossy().to_ascii_lowercase();
+    let status = if archive_str.ends_with(".zip") {
+        if let Ok(st) = Command::new("unzip")
+            .arg("-o")
+            .arg("-q")
+            .arg(archive)
+            .arg("-d")
+            .arg(&unpack_dir)
+            .status()
+        {
+            st
+        } else {
+            Command::new("tar")
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&unpack_dir)
+                .status()
+                .map_err(|e| format!("Failed to invoke unzip/tar: {}", e))?
+        }
     } else {
-        cmd.arg("-xzf");
-    }
-    let status = cmd
-        .arg(archive)
-        .arg("-C")
-        .arg(&unpack_dir)
-        .status()
-        .map_err(|e| format!("Failed to invoke tar: {}", e))?;
+        let mut cmd = Command::new("tar");
+        if archive_str.ends_with(".tar.gz") || archive_str.ends_with(".tgz") {
+            cmd.arg("-xzf");
+        } else {
+            cmd.arg("-xf");
+        }
+        cmd.arg(archive)
+            .arg("-C")
+            .arg(&unpack_dir)
+            .status()
+            .map_err(|e| format!("Failed to invoke tar: {}", e))?
+    };
 
     if !status.success() {
         return Err(format!("Archive extraction exited with status {:?}", status.code()));
@@ -102,6 +139,7 @@ pub fn swap_runtime_files(
     target_dir: &Path,
     backup_dir: &Path,
 ) -> Result<(Option<String>, Option<u64>), String> {
+    fs::create_dir_all(target_dir).map_err(|e| format!("Failed to create target dir: {}", e))?;
     fs::create_dir_all(backup_dir).map_err(|e| format!("Failed to create backup dir: {}", e))?;
     let mut moved_names: Vec<OsString> = Vec::new();
 

@@ -7,15 +7,30 @@
 // =============================================================================
 
 mod api;
+mod api_auth;
+pub mod auth;
 mod engine;
 mod hardware;
 mod models;
+pub mod reasoning;
 
 mod sglang;
+mod llama_args;
 mod llama_server;
 mod llama_updater;
 mod llama_updater_fs;
 mod llama_updater_match;
+mod models_hf;
+mod models_splits;
+mod runtime_api;
+mod runtime_catalog;
+mod runtime_installer;
+mod runtime_installer_extra;
+mod runtime_net;
+mod runtime_paths;
+mod runtime_process;
+mod runtime_remove;
+mod runtime_types;
 mod diffusion_common;
 mod diffusion_companions;
 mod diffusion_runner;
@@ -31,6 +46,8 @@ pub enum ActiveEngine {
     Llama(engine::InferenceEngine),
     LlamaServer(llama_server::LlamaServerEngine),
     Sglang(sglang::SglangEngine),
+    RuntimeProcess(runtime_process::ManagedPythonServer),
+    ExternalProxy(runtime_process::ExternalEndpointEngine),
 }
 
 use std::collections::HashMap;
@@ -78,6 +95,10 @@ pub struct AppState {
     pub active_diffusion: RwLock<ActiveDiffusionConfig>,
     pub diffusion_progress: Arc<RwLock<Option<diffusion_runner::DiffusionProgressDto>>>,
     pub diffusion_cancel: Arc<RwLock<Option<tokio::sync::watch::Sender<bool>>>>,
+    pub api_keys: RwLock<auth::ApiKeyStore>,
+    pub active_runtime_id: RwLock<Option<String>>,
+    pub active_runtime_caps: RwLock<Option<runtime_types::RuntimeCapabilities>>,
+    pub runtime_install_states: RwLock<HashMap<String, runtime_types::RuntimeInstallState>>,
 }
 
 #[derive(Parser, Debug)]
@@ -119,6 +140,12 @@ async fn main() {
     tracing::info!("🚀 exovon-daemon starting on port {}", args.port);
     tracing::info!("📂 Models directory: {}", models_dir);
 
+    // On APUs/GPUs with unified memory (UMA), allow Vulkan buffers to fall back to
+    // host system memory (GTT) when device-local VRAM is tight, keeping calculation on GPU.
+    if std::env::var("GGML_VK_ALLOW_SYSMEM_FALLBACK").is_err() {
+        std::env::set_var("GGML_VK_ALLOW_SYSMEM_FALLBACK", "1");
+    }
+
     // Detect hardware capabilities
     let hw = hardware::detect();
     tracing::info!("🖥️  Hardware: {} ({})", hw.gpu_description, hw.backend_recommendation);
@@ -128,9 +155,10 @@ async fn main() {
     let mut initial_downloads = HashMap::new();
     let mut initial_urls = HashMap::new();
 
-    for (fname, record) in manifest {
+    for (fname, record) in &manifest {
+        let fname = fname.clone();
         initial_urls.insert(fname.clone(), record.url.clone());
-        let file_path = models::resolve_download_file_path(&models_dir, &fname, Some(&record));
+        let file_path = models::resolve_download_file_path(&models_dir, &fname, Some(record));
         let aria2_companion = std::path::PathBuf::from(format!("{}.aria2", file_path.display()));
         let has_aria2 = aria2_companion.exists();
         let existing = if file_path.exists() {
@@ -195,6 +223,13 @@ async fn main() {
         }
     }
 
+    for orphan in models_splits::discover_resumable_aria2_downloads(&models_dir, &manifest) {
+        if let Some(ref url) = orphan.url {
+            initial_urls.entry(orphan.model_name.clone()).or_insert_with(|| url.clone());
+        }
+        initial_downloads.entry(orphan.model_name.clone()).or_insert(orphan);
+    }
+
     let initial_hf_token = std::env::var("HF_TOKEN")
         .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
         .ok()
@@ -216,6 +251,10 @@ async fn main() {
         active_diffusion: RwLock::new(ActiveDiffusionConfig::default()),
         diffusion_progress: Arc::new(RwLock::new(None)),
         diffusion_cancel: Arc::new(RwLock::new(None)),
+        api_keys: RwLock::new(auth::ApiKeyStore::load()),
+        active_runtime_id: RwLock::new(None),
+        active_runtime_caps: RwLock::new(None),
+        runtime_install_states: RwLock::new(HashMap::new()),
     });
 
     let app = api::build_router(state.clone());
@@ -269,7 +308,8 @@ async fn shutdown_signal(state: Arc<AppState>) {
         match eng {
             ActiveEngine::LlamaServer(mut ls) => ls.unload().await,
             ActiveEngine::Sglang(mut sg) => sg.unload().await,
-            ActiveEngine::Llama(_) => {}
+            ActiveEngine::RuntimeProcess(mut rp) => rp.unload().await,
+            ActiveEngine::Llama(_) | ActiveEngine::ExternalProxy(_) => {}
         }
     }
 }

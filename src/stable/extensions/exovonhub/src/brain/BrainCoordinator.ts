@@ -250,6 +250,8 @@ export class BrainCoordinator implements IBrainCoordinator {
   private workerRoundRobin = 0;
   private pendingEmbeddings: Map<string, { resolve: (val: number[] | null) => void, reject: (err: any) => void, timer?: NodeJS.Timeout }> = new Map();
   public isSyncing = false;
+  public hasVecTable = false;
+  private syncWatchdogTimer: NodeJS.Timeout | null = null;
   private syncDebounceTimer: NodeJS.Timeout | null = null;
   private dirtyFiles: Map<string, string> = new Map();
   private downloadProgresses: Map<string, { report: (val: any) => void, resolve: () => void }> = new Map();
@@ -419,8 +421,16 @@ export class BrainCoordinator implements IBrainCoordinator {
 
     try {
       this.db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS vec_symbols USING vec0(embedding float[384])`);
+      const row = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vec_symbols'").get();
+      this.hasVecTable = !!row;
+      if (this.hasVecTable) {
+        console.log('[Astrolabe Brain] Vector table (vec_symbols) active.');
+      } else {
+        console.log('[Astrolabe Brain] Operating in Graph-only mode (No vec0 extension).');
+      }
     } catch (e) {
-      // vec0 might already exist
+      this.hasVecTable = false;
+      console.log('[Astrolabe Brain] Operating in Graph-only mode (No vec0 extension).');
     }
 
     // Seamlessly import all legacy chat history from old workspace databases into the unified DB
@@ -578,6 +588,10 @@ export class BrainCoordinator implements IBrainCoordinator {
           pending.resolve(null);
           this.pendingEmbeddings.delete(msg.id);
         }
+      } else if (msg.type === 'error') {
+        console.warn('[Astrolabe Brain] Vector Worker reported error:', msg.error);
+        this.isWorkerReady = false;
+        this.workerRespawnCount = 999; // Prevent thrashing respawns on missing deps
       } else if (msg.type === 'progress') {
         const info = msg.info;
         // Only track the main model weights file to prevent UI spam from multiple workers/files
@@ -670,6 +684,25 @@ export class BrainCoordinator implements IBrainCoordinator {
   private setSyncing(state: boolean) {
     if (this.isSyncing !== state) {
       this.isSyncing = state;
+      if (state) {
+        if (this.syncWatchdogTimer) {
+          clearTimeout(this.syncWatchdogTimer);
+        }
+        this.syncWatchdogTimer = setTimeout(() => {
+          if (this.isSyncing) {
+            console.warn('[Astrolabe Brain] Watchdog timeout: resetting stuck isSyncing to false.');
+            this.isSyncing = false;
+            this.dirtyFiles.clear();
+            this.status = 'ready';
+            this.onSyncStateChange?.(false);
+          }
+        }, 10000); // 10s watchdog to guarantee UI never gets stuck
+      } else {
+        if (this.syncWatchdogTimer) {
+          clearTimeout(this.syncWatchdogTimer);
+          this.syncWatchdogTimer = null;
+        }
+      }
       this.onSyncStateChange?.(state);
     }
   }
@@ -731,17 +764,20 @@ export class BrainCoordinator implements IBrainCoordinator {
       this.lastError = null;
       const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
       if (workspaceRoot) {
-        const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE workspace_path = ?').all(workspaceRoot) as any[];
-        for (const oldSym of oldSymbols) {
-          if (oldSym.hash_id) {
-            try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
+        if (this.hasVecTable) {
+          const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE workspace_path = ?').all(workspaceRoot) as any[];
+          for (const oldSym of oldSymbols) {
+            if (oldSym.hash_id) {
+              try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
+            }
           }
         }
         this.db.prepare('DELETE FROM symbols WHERE workspace_path = ?').run(workspaceRoot);
         this.db.prepare('DELETE FROM edges WHERE workspace_path = ?').run(workspaceRoot);
         this.db.prepare('DELETE FROM indexed_files WHERE workspace_path = ?').run(workspaceRoot);
       } else {
-        this.db.exec('DELETE FROM symbols; DELETE FROM edges; DELETE FROM indexed_files; DELETE FROM vec_symbols;');
+        const sql = 'DELETE FROM symbols; DELETE FROM edges; DELETE FROM indexed_files;' + (this.hasVecTable ? ' DELETE FROM vec_symbols;' : '');
+        this.db.exec(sql);
       }
       await this.seedWorkspace();
       this.status = 'ready';
@@ -848,11 +884,13 @@ export class BrainCoordinator implements IBrainCoordinator {
     if (toDelete.length > 0) {
        const gcTx = this.db.transaction(() => {
           for (const relPath of toDelete) {
-             const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(relPath, workspaceRoot) as any[];
-             for (const oldSym of oldSymbols) {
-                if (oldSym.hash_id) {
-                    try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
-                }
+             if (this.hasVecTable) {
+               const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(relPath, workspaceRoot) as any[];
+               for (const oldSym of oldSymbols) {
+                  if (oldSym.hash_id) {
+                      try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
+                  }
+               }
              }
              this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(relPath, workspaceRoot);
              this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(relPath, workspaceRoot);
@@ -935,136 +973,149 @@ export class BrainCoordinator implements IBrainCoordinator {
       return;
     }
 
-    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-
-    // Capture current snapshot of dirty files (keys are already relative paths)
-    const filesToProcess = Array.from(this.dirtyFiles.entries()).map(([relPath, content]) => ({ relPath, content }));
-    this.dirtyFiles.clear();
-
-    const insertSymbol = this.db.prepare('INSERT OR REPLACE INTO symbols (id, hash_id, file_path, name, kind, line_start, line_end, content, workspace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
-    const insertEdge = this.db.prepare('INSERT OR IGNORE INTO edges (source_id, target_id, relation_type, file_path, workspace_path) VALUES (?, ?, ?, ?, ?)');
-    const insertVec = this.db.prepare('INSERT INTO vec_symbols(rowid, embedding) VALUES(?, ?)');
-    const insertFileMeta = this.db.prepare('INSERT OR REPLACE INTO indexed_files (relative_path, mtime, size, workspace_path) VALUES (?, ?, ?, ?)');
-
-    const itemsToInsert: any[] = [];
-    const filesMetaToInsert: any[] = [];
-    const pLimit = 4; // concurrency limit
-    let running = 0;
-    
-    // 1. Gather all data including async embeddings with concurrency control
-    // Process in smaller chunks to avoid event loop starvation and massive promise arrays
-    const CHUNK_SIZE = 10;
-    
-    for (let i = 0; i < filesToProcess.length; i += CHUNK_SIZE) {
-      const chunk = filesToProcess.slice(i, i + CHUNK_SIZE);
-      const promises: Promise<void>[] = [];
-      
-      for (const file of chunk) {
-        try {
-          // Determine absolute path for physical disk ops, but store relative
-          const rootUri = vscode.workspace.workspaceFolders?.[0]?.uri;
-          if (!rootUri) continue;
-          const absPath = vscode.Uri.joinPath(rootUri, file.relPath).fsPath;
-          const stat = await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
-          filesMetaToInsert.push({ relPath: file.relPath, mtime: stat.mtime, size: stat.size });
-          
-          const { symbols, edges } = await GraphIndexer.parseFile(absPath, file.content);
-          
-          // Yield main thread after each heavy parsing operation to keep UI responsive
-          await new Promise(r => setTimeout(r, 5));
-          
-          for (const sym of symbols) {
-            const rowId = fnv1a32(sym.id); // Robust deterministic ID
-            const lines = file.content.split('\n');
-            const content = lines.slice(sym.lineStart - 1, sym.lineEnd).join('\n');
-            
-            const task = async () => {
-               while(running >= pLimit) { await new Promise(r => setTimeout(r, 10)); }
-               running++;
-               try {
-                 const embedding = await this.getEmbedding(content);
-                 // Rewrite sym file paths to relative for storage
-                 const relativeSymPath = vscode.workspace.asRelativePath(sym.filePath, false);
-                 itemsToInsert.push({ file, sym: { ...sym, filePath: relativeSymPath }, rowId, content, embedding, edges });
-               } finally {
-                 running--;
-               }
-            };
-            promises.push(task());
-          }
-        } catch (e) {
-          console.error(`Failed to index file ${file.relPath}:`, e);
-        }
-      }
-      await Promise.all(promises);
-      
-      // Yield to event loop to allow agent calls to sneak through
-      await new Promise(r => setTimeout(r, 15));
-    }
-
-    // Reconcile graph edges (BM-3)
-    // Create a map of names to their canonical symbol IDs
-    const nameToId = new Map<string, string>();
-    for (const item of itemsToInsert) {
-       nameToId.set(item.sym.name, item.sym.id);
-    }
-
-    // 2. Execute synchronous SQLite transaction (Problem 10 - Atomic Commits)
-    const transaction = this.db.transaction(() => {
-      // Clear old entries for all processed files for THIS workspace
-      for (const file of filesToProcess) {
-        const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(file.relPath, workspaceRoot) as any[];
-        for (const oldSym of oldSymbols) {
-           if (oldSym.hash_id) {
-               try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
-           }
-        }
-        this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
-        this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
-      }
-      
-      for (const meta of filesMetaToInsert) {
-         insertFileMeta.run(meta.relPath, meta.mtime, meta.size, workspaceRoot);
-      }
-
-      for (const item of itemsToInsert) {
-        insertSymbol.run(item.sym.id, item.rowId, item.sym.filePath, item.sym.name, item.sym.kind, item.sym.lineStart, item.sym.lineEnd, item.content, workspaceRoot);
-        if (item.embedding) {
-           try { insertVec.run(item.rowId, new Float32Array(item.embedding).buffer); } catch (e) {}
-        }
-        for (let edge of item.edges) {
-          // Reconcile 'unresolved:name'
-          let targetId = edge.targetId;
-          if (targetId.startsWith('unresolved:')) {
-             const targetName = targetId.split(':')[1];
-             if (nameToId.has(targetName)) {
-                targetId = nameToId.get(targetName)!;
-             }
-          }
-          
-          // Reconcile relative edge paths
-          const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-          const relSourceId = edge.sourceId.replace(rootPath + path.sep, '');
-          const relTargetId = targetId.replace(rootPath + path.sep, '');
-          
-          insertEdge.run(relSourceId, relTargetId, edge.relationType, item.sym.filePath, workspaceRoot);
-        }
-      }
-    });
-
     try {
-       transaction();
-       this.worldVersion++;
-    } catch (e) {
-       console.error("Brain index transaction failed:", e);
-    }
-    
-    // Check if more files trickled in during processing
-    if (this.dirtyFiles.size === 0) {
-      this.setSyncing(false);
+      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+
+      // Capture current snapshot of dirty files (keys are already relative paths)
+      const filesToProcess = Array.from(this.dirtyFiles.entries()).map(([relPath, content]) => ({ relPath, content }));
+      this.dirtyFiles.clear();
+
+      const insertSymbol = this.db.prepare('INSERT OR REPLACE INTO symbols (id, hash_id, file_path, name, kind, line_start, line_end, content, workspace_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      const insertEdge = this.db.prepare('INSERT OR IGNORE INTO edges (source_id, target_id, relation_type, file_path, workspace_path) VALUES (?, ?, ?, ?, ?)');
+      let insertVec: any = null;
+      if (this.hasVecTable) {
+        try {
+          insertVec = this.db.prepare('INSERT INTO vec_symbols(rowid, embedding) VALUES(?, ?)');
+        } catch (e) {
+          this.hasVecTable = false;
+          insertVec = null;
+        }
+      }
+      const insertFileMeta = this.db.prepare('INSERT OR REPLACE INTO indexed_files (relative_path, mtime, size, workspace_path) VALUES (?, ?, ?, ?)');
+
+      const itemsToInsert: any[] = [];
+      const filesMetaToInsert: any[] = [];
+      const pLimit = 4; // concurrency limit
+      let running = 0;
+      
+      // 1. Gather all data including async embeddings with concurrency control
+      // Process in smaller chunks to avoid event loop starvation and massive promise arrays
+      const CHUNK_SIZE = 10;
+      
+      for (let i = 0; i < filesToProcess.length; i += CHUNK_SIZE) {
+        const chunk = filesToProcess.slice(i, i + CHUNK_SIZE);
+        const promises: Promise<void>[] = [];
+        
+        for (const file of chunk) {
+          try {
+            // Determine absolute path for physical disk ops, but store relative
+            const rootUri = vscode.workspace.workspaceFolders?.[0]?.uri;
+            if (!rootUri) continue;
+            const absPath = vscode.Uri.joinPath(rootUri, file.relPath).fsPath;
+            const stat = await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
+            filesMetaToInsert.push({ relPath: file.relPath, mtime: stat.mtime, size: stat.size });
+            
+            const { symbols, edges } = await GraphIndexer.parseFile(absPath, file.content);
+            
+            // Yield main thread after each heavy parsing operation to keep UI responsive
+            await new Promise(r => setTimeout(r, 5));
+            
+            for (const sym of symbols) {
+              const rowId = fnv1a32(sym.id); // Robust deterministic ID
+              const lines = file.content.split('\n');
+              const content = lines.slice(sym.lineStart - 1, sym.lineEnd).join('\n');
+              
+              const task = async () => {
+                 while(running >= pLimit) { await new Promise(r => setTimeout(r, 10)); }
+                 running++;
+                 try {
+                   const embedding = this.hasVecTable ? await this.getEmbedding(content) : null;
+                   // Rewrite sym file paths to relative for storage
+                   const relativeSymPath = vscode.workspace.asRelativePath(sym.filePath, false);
+                   itemsToInsert.push({ file, sym: { ...sym, filePath: relativeSymPath }, rowId, content, embedding, edges });
+                 } finally {
+                   running--;
+                 }
+              };
+              promises.push(task());
+            }
+          } catch (e) {
+            console.error(`Failed to index file ${file.relPath}:`, e);
+          }
+        }
+        await Promise.all(promises);
+        
+        // Yield to event loop to allow agent calls to sneak through
+        await new Promise(r => setTimeout(r, 15));
+      }
+
+      // Reconcile graph edges (BM-3)
+      // Create a map of names to their canonical symbol IDs
+      const nameToId = new Map<string, string>();
+      for (const item of itemsToInsert) {
+         nameToId.set(item.sym.name, item.sym.id);
+      }
+
+      // 2. Execute synchronous SQLite transaction (Problem 10 - Atomic Commits)
+      const transaction = this.db.transaction(() => {
+        // Clear old entries for all processed files for THIS workspace
+        for (const file of filesToProcess) {
+          if (this.hasVecTable) {
+            const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(file.relPath, workspaceRoot) as any[];
+            for (const oldSym of oldSymbols) {
+               if (oldSym.hash_id) {
+                   try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
+               }
+            }
+          }
+          this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
+          this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
+        }
+        
+        for (const meta of filesMetaToInsert) {
+           insertFileMeta.run(meta.relPath, meta.mtime, meta.size, workspaceRoot);
+        }
+
+        for (const item of itemsToInsert) {
+          insertSymbol.run(item.sym.id, item.rowId, item.sym.filePath, item.sym.name, item.sym.kind, item.sym.lineStart, item.sym.lineEnd, item.content, workspaceRoot);
+          if (this.hasVecTable && insertVec && item.embedding) {
+             try { insertVec.run(item.rowId, new Float32Array(item.embedding).buffer); } catch (e) {}
+          }
+          for (let edge of item.edges) {
+            // Reconcile 'unresolved:name'
+            let targetId = edge.targetId;
+            if (targetId.startsWith('unresolved:')) {
+               const targetName = targetId.split(':')[1];
+               if (nameToId.has(targetName)) {
+                  targetId = nameToId.get(targetName)!;
+               }
+            }
+            
+            // Reconcile relative edge paths
+            const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const relSourceId = edge.sourceId.replace(rootPath + path.sep, '');
+            const relTargetId = targetId.replace(rootPath + path.sep, '');
+            
+            insertEdge.run(relSourceId, relTargetId, edge.relationType, item.sym.filePath, workspaceRoot);
+          }
+        }
+      });
+
+      transaction();
+      this.worldVersion++;
       this.status = 'ready';
-    } else {
-      this.flushDirtyQueue();
+      this.lastError = null;
+    } catch (e: any) {
+      console.error("[BrainCoordinator] Brain index transaction failed:", e);
+      this.lastError = e?.message || String(e);
+      this.status = 'failed';
+    } finally {
+      // Check if more files trickled in during processing
+      if (this.dirtyFiles.size === 0) {
+        this.setSyncing(false);
+      } else {
+        setTimeout(() => this.flushDirtyQueue(), 100);
+      }
     }
   }
 
@@ -1120,22 +1171,24 @@ export class BrainCoordinator implements IBrainCoordinator {
        }
        
        // 2. Semantic hybrid
-       const embedding = await this.getEmbedding(userQuery);
-       if (embedding) {
-          const search = this.db.prepare(`
-            SELECT v.rowid, v.distance, s.id, s.content, s.name, s.file_path
-            FROM vec_symbols v
-            JOIN symbols s ON v.rowid = s.hash_id
-            WHERE v.embedding MATCH ?
-            ORDER BY v.distance
-            LIMIT 10
-          `).all(new Float32Array(embedding).buffer) as any[];
-          
-          for (const res of search) {
-             if (!results.find(r => r.id === res.id)) {
-                results.push(res);
-             }
-          }
+       if (this.hasVecTable) {
+         const embedding = await this.getEmbedding(userQuery);
+         if (embedding) {
+           const search = this.db.prepare(`
+             SELECT v.rowid, v.distance, s.id, s.content, s.name, s.file_path
+             FROM vec_symbols v
+             JOIN symbols s ON v.rowid = s.hash_id
+             WHERE v.embedding MATCH ?
+             ORDER BY v.distance
+             LIMIT 10
+           `).all(new Float32Array(embedding).buffer) as any[];
+           
+           for (const res of search) {
+              if (!results.find(r => r.id === res.id)) {
+                 results.push(res);
+              }
+           }
+         }
        }
     } catch (e) {
        console.error('Smart search error:', e);
@@ -1588,7 +1641,9 @@ export class BrainCoordinator implements IBrainCoordinator {
       console.log(`[BrainCoordinator] Missing commits for diff, falling back to full clear.`);
       this.db.exec('DELETE FROM symbols');
       this.db.exec('DELETE FROM edges');
-      this.db.exec('DELETE FROM vec_symbols');
+      if (this.hasVecTable) {
+        this.db.exec('DELETE FROM vec_symbols');
+      }
       this.worldVersion++;
       return;
     }

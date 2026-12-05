@@ -51,6 +51,9 @@ export interface LiveQuantOption {
   sizeGB: number;
   sizeDisplay: string;
   directUrl: string;
+  partCount?: number;
+  isPle?: boolean;
+  isMtp?: boolean;
 }
 
 export interface SpecGridCard {
@@ -156,21 +159,21 @@ export function getModelModalityInfo(m: HfLiveModel): { label: string; color: st
   const tags = (m.tags || []).map((t) => t.toLowerCase());
 
   if (p === 'text-to-image' || p === 'image-to-image' || id.includes('flux') || id.includes('sdxl') || id.includes('stable-diffusion') || id.includes('janus') || tags.includes('text-to-image')) {
-    return { label: 'IMAGE', color: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' };
+    return { label: 'IMAGE', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
   }
   if (p === 'text-to-video' || p === 'image-to-video' || id.includes('wan') || id.includes('cogvideo') || id.includes('animatediff') || id.includes('svd') || tags.includes('text-to-video')) {
-    return { label: 'VIDEO', color: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+    return { label: 'VIDEO', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
   }
   if (p === 'text-to-speech' || id.includes('kokoro') || id.includes('piper') || id.includes('bark') || tags.includes('text-to-speech')) {
-    return { label: 'TTS', color: 'bg-amber-500/15 text-amber-300 border-amber-500/30' };
+    return { label: 'TTS', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
   }
   if (p === 'automatic-speech-recognition' || id.includes('whisper') || tags.includes('automatic-speech-recognition')) {
-    return { label: 'STT', color: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30' };
+    return { label: 'STT', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
   }
   if (p === 'text-to-audio' || p === 'audio-to-audio' || id.includes('musicgen') || id.includes('audiocraft') || tags.includes('text-to-audio')) {
-    return { label: 'MUSIC', color: 'bg-rose-500/15 text-rose-300 border-rose-500/30' };
+    return { label: 'MUSIC', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
   }
-  return { label: 'LLM', color: 'bg-sky-500/15 text-sky-300 border-sky-500/30' };
+  return { label: 'LLM', color: 'bg-zinc-800/90 text-zinc-200 border-white/10' };
 }
 
 function formatWeightBytes(rawBytes: number): { sizeGB: number; sizeDisplay: string } {
@@ -190,7 +193,13 @@ export function extractQuantOptions(modelId: string, siblings?: HfModelDetails['
   const candidates = (siblings || []).filter((s) => {
     if (!s.rfilename) return false;
     const fn = s.rfilename.toLowerCase();
-    return fn.endsWith('.gguf') || fn.endsWith('.safetensors') || fn.endsWith('.onnx') || fn.endsWith('.bin');
+    return (
+      fn.endsWith('.gguf') ||
+      fn.endsWith('.gguf_file') ||
+      fn.endsWith('.safetensors') ||
+      fn.endsWith('.onnx') ||
+      fn.endsWith('.bin')
+    );
   });
 
   const nonMeta = candidates.filter((s) => {
@@ -202,36 +211,94 @@ export function extractQuantOptions(modelId: string, siblings?: HfModelDetails['
   });
 
   const usable = nonMeta.length > 0 ? nonMeta : candidates;
-  const formatRank = (ext: string) => (ext === 'GGUF' ? 0 : ext === 'SAFETENSORS' ? 1 : ext === 'ONNX' ? 2 : 3);
+  const formatRank = (ext: string) =>
+    ext === 'GGUF' ? 0 : ext === 'GGUF_FILE' ? 1 : ext === 'SAFETENSORS' ? 2 : ext === 'ONNX' ? 3 : 4;
 
-  return usable
-    .map((f) => {
-      const fn = f.rfilename;
-      const quantMatch = fn.match(/(Q\d+_[A-Za-z0-9_]+|IQ\d+_[A-Za-z0-9_]+|F16|F32|Q8_0|Q4_0|Q4_1|Q5_0|Q5_1|BF16|NVFP4|FP8|FP4)/i);
-      const extMatch = fn.match(/\.(safetensors|onnx|bin|gguf)$/i);
-      const ext = extMatch ? extMatch[1].toUpperCase() : 'WEIGHTS';
-      const quant = quantMatch ? quantMatch[1].toUpperCase() : ext;
+  // Group split GGUF shards (e.g. model-00001-of-00002.gguf .. model-00002-of-00002.gguf)
+  const splitGroups = new Map<string, { first: string; partCount: number; totalBytes: number }>();
+  const nonSplit: typeof usable = [];
+
+  for (const f of usable) {
+    const match = f.rfilename.match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/i);
+    if (match) {
+      const stem = match[1];
+      const partIdx = parseInt(match[2], 10);
+      const totalParts = parseInt(match[3], 10);
       const rawBytes = f.lfs?.size || f.size || 0;
-      const { sizeGB, sizeDisplay } = formatWeightBytes(rawBytes);
-      return {
-        filename: fn,
-        quant,
-        ext,
-        sizeBytes: rawBytes,
-        sizeGB,
-        sizeDisplay,
-        directUrl: `https://huggingface.co/${modelId}/resolve/main/${fn}`
-      };
-    })
-    .sort((a, b) => formatRank(a.ext) - formatRank(b.ext) || b.sizeBytes - a.sizeBytes);
+      const existing = splitGroups.get(stem);
+      if (existing) {
+        existing.totalBytes += rawBytes;
+        existing.partCount = Math.max(existing.partCount, totalParts);
+        if (partIdx === 1) existing.first = f.rfilename;
+      } else {
+        splitGroups.set(stem, {
+          first: f.rfilename,
+          partCount: totalParts,
+          totalBytes: rawBytes,
+        });
+      }
+    } else {
+      nonSplit.push(f);
+    }
+  }
+
+  const toOption = (filename: string, rawBytes: number, partCount?: number): LiveQuantOption => {
+    const isPle = filename.toLowerCase().endsWith('.gguf_file');
+    const isMtp = !isPle && /(?:^|\/)mtp[-_/]/i.test(filename);
+    const quantMatch = filename.match(
+      /((?:UD-)?(?:PTQ\d+_\d+|PQ\d+_\d+|IQ\d+_[A-Za-z0-9_]+|Q\d+_[A-Za-z0-9_]+|F16|F32|Q8_0|Q4_0|Q4_1|Q5_0|Q5_1|BF16|NVFP4|FP8|FP4))/i,
+    );
+    const extMatch = filename.match(/\.(safetensors|onnx|bin|gguf_file|gguf)$/i);
+    const ext = extMatch ? extMatch[1].toUpperCase() : 'WEIGHTS';
+    const quant = isPle ? 'PLE' : isMtp ? 'MTP DRAFT' : quantMatch ? quantMatch[1].toUpperCase() : ext;
+    const { sizeGB, sizeDisplay } = formatWeightBytes(rawBytes);
+    return {
+      filename,
+      quant,
+      ext,
+      sizeBytes: rawBytes,
+      sizeGB,
+      sizeDisplay,
+      directUrl: `https://huggingface.co/${modelId}/resolve/main/${filename}`,
+      ...(partCount && partCount > 1 ? { partCount } : {}),
+      ...(isPle ? { isPle: true } : {}),
+      ...(isMtp ? { isMtp: true } : {}),
+    };
+  };
+
+  const options: LiveQuantOption[] = [
+    ...Array.from(splitGroups.values()).map((g) => toOption(g.first, g.totalBytes, g.partCount)),
+    ...nonSplit.map((f) => toOption(f.rfilename, f.lfs?.size || f.size || 0)),
+  ];
+
+  return options.sort((a, b) => formatRank(a.ext) - formatRank(b.ext) || b.sizeBytes - a.sizeBytes);
+}
+
+/** Formats a weight option into a concise, formal label for dropdown selection. */
+export function formatQuantOptionLabel(option: LiveQuantOption): string {
+  const leaf = option.filename.split('/').pop() || option.filename;
+  const cleanTitle = leaf.replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, '');
+  if (option.partCount && option.partCount > 1) {
+    return `${option.quant} · ${cleanTitle} (Split Archive, ${option.partCount} Shards) — ${option.sizeDisplay}`;
+  }
+  return `${option.quant} · ${cleanTitle} — ${option.sizeDisplay}`;
 }
 
 export function pickPreferredQuantIndex(quants: LiveQuantOption[]): number {
   if (quants.length === 0) return 0;
+  const isMainWeight = (q: LiveQuantOption) => !q.isPle && !q.isMtp;
   for (const target of QUANT_PRIORITY) {
-    const idx = quants.findIndex((q) => q.quant === target && (q.sizeBytes === 0 || q.sizeBytes >= 1024 * 1024));
+    const idx = quants.findIndex(
+      (q) => isMainWeight(q) && q.quant === target && (q.sizeBytes === 0 || q.sizeBytes >= 1024 * 1024),
+    );
     if (idx !== -1) return idx;
   }
+  const substantialMain = quants.findIndex(
+    (q) => isMainWeight(q) && (q.sizeBytes === 0 || q.sizeBytes >= 1024 * 1024),
+  );
+  if (substantialMain !== -1) return substantialMain;
+  const anyMain = quants.findIndex(isMainWeight);
+  if (anyMain !== -1) return anyMain;
   const substantial = quants.findIndex((q) => q.sizeBytes >= 1024 * 1024);
   return substantial !== -1 ? substantial : 0;
 }

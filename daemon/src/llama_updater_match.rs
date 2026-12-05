@@ -23,7 +23,8 @@ pub struct GhRelease {
 }
 
 /// Extract numeric build id from `llama-server --version` stdout/stderr
-/// (e.g. `"version: 0.9.0-dev (build 12255, commit 940a30ee3)"` -> `Some(12255)`).
+/// (e.g. `"version: 0.9.0-dev (build 12255, commit 940a30ee3)"` -> `Some(12255)`,
+/// or `"prism-b12232-f702476"` -> `Some(12232)`).
 pub fn parse_llama_build_number(version_output: &str) -> Option<u64> {
     let lower = version_output.to_ascii_lowercase();
     if let Some(idx) = lower.find("build ") {
@@ -33,9 +34,8 @@ pub fn parse_llama_build_number(version_output: &str) -> Option<u64> {
             return Some(n);
         }
     }
-    for token in lower.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if let Some(num_str) = trimmed.strip_prefix('b') {
+    for token in lower.split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '/' | '(' | ')' | ',' | ':')) {
+        if let Some(num_str) = token.strip_prefix('b') {
             if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(n) = num_str.parse::<u64>() {
                     return Some(n);
@@ -46,13 +46,46 @@ pub fn parse_llama_build_number(version_output: &str) -> Option<u64> {
     None
 }
 
-/// Parse upstream tag such as `"b12283"` -> `Some(12283)`.
+/// Parse upstream or fork tag such as `"b12283"` or `"prism-b12232-f702476"` -> `Some(12232)`.
 pub fn parse_release_tag_build(tag: &str) -> Option<u64> {
-    let digits = tag.trim().strip_prefix('b')?;
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
+    let trimmed = tag.trim();
+    if let Some(digits) = trimmed.strip_prefix('b').or_else(|| trimmed.strip_prefix('B')) {
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return digits.parse::<u64>().ok();
+        }
     }
-    digits.parse::<u64>().ok()
+    for part in trimmed.split(|c| matches!(c, '-' | '_' | '/')) {
+        if let Some(digits) = part.strip_prefix('b').or_else(|| part.strip_prefix('B')) {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = digits.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Ordered asset substring preferences for a specific backend on (os, arch).
+pub fn select_patterns_for_backend(os: &str, arch: &str, backend: &str) -> Vec<&'static str> {
+    let b = backend.to_ascii_lowercase();
+    match (os, arch, b.as_str()) {
+        ("linux", "x86_64", "cuda") => vec!["-bin-ubuntu-cuda-", "ubuntu-cuda", "linux-cuda"],
+        ("linux", "x86_64", "rocm") => vec!["-bin-ubuntu-rocm-", "ubuntu-rocm", "linux-rocm", "hip"],
+        ("linux", "x86_64", "sycl") => vec!["-bin-ubuntu-sycl-", "ubuntu-sycl", "linux-sycl"],
+        ("linux", "x86_64", "vulkan") => vec!["-bin-ubuntu-vulkan-x64", "ubuntu-vulkan", "linux-vulkan"],
+        ("linux", "x86_64", "cpu") => vec!["-bin-ubuntu-x64.tar.gz", "-bin-ubuntu-cpu-", "ubuntu-cpu", "linux-x64"],
+        ("linux", "aarch64", _) => vec!["-bin-ubuntu-arm64", "-bin-linux-arm64", "ubuntu-arm64", "linux-arm64"],
+        ("windows", "x86_64", "cuda") => vec!["-bin-win-cuda-", "win-cuda"],
+        ("windows", "x86_64", "rocm") => vec!["-bin-win-rocm-", "win-rocm", "win-hip"],
+        ("windows", "x86_64", "sycl") => vec!["-bin-win-sycl-", "win-sycl"],
+        ("windows", "x86_64", "vulkan") => vec!["-bin-win-vulkan-", "win-vulkan"],
+        ("windows", "x86_64", "cpu") => vec!["-bin-win-cpu-x64", "win-cpu", "win-avx2-x64", "win-x64"],
+        ("windows", "aarch64", _) => vec!["-bin-win-cpu-arm64", "-bin-win-arm64", "win-arm64"],
+        ("macos", "aarch64", _) => vec!["-bin-macos-arm64", "macos-arm64", "osx-arm64"],
+        ("macos", "x86_64", _) => vec!["-bin-macos-x64", "macos-x64", "osx-x64"],
+        _ => vec![],
+    }
 }
 
 /// Determine platform/backend label and ordered release asset substring preferences.
@@ -118,6 +151,37 @@ pub fn select_best_release<'a>(
     best
 }
 
+/// Flexible release selection for upstream + forks (supports exact `release_tag`,
+/// `b<N>` / `prism-b<N>-*` build tags, and newest matching asset fallback when tags lack `b<N>`).
+pub fn select_best_release_for_repo<'a>(
+    releases: &'a [GhRelease],
+    patterns: &[&str],
+    requested_tag: Option<&str>,
+    allow_non_build_tag: bool,
+) -> Option<(&'a GhRelease, Option<u64>, &'a GhAsset)> {
+    if let Some(tag) = requested_tag.map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(rel) = releases.iter().find(|r| r.tag_name == tag) {
+            if let Some(asset) = match_asset(&rel.assets, patterns) {
+                return Some((rel, parse_release_tag_build(&rel.tag_name), asset));
+            }
+        }
+        return None;
+    }
+
+    if let Some((rel, build, asset)) = select_best_release(releases, patterns) {
+        return Some((rel, Some(build), asset));
+    }
+
+    if allow_non_build_tag {
+        for rel in releases {
+            if let Some(asset) = match_asset(&rel.assets, patterns) {
+                return Some((rel, parse_release_tag_build(&rel.tag_name), asset));
+            }
+        }
+    }
+    None
+}
+
 fn match_asset<'a>(assets: &'a [GhAsset], patterns: &[&str]) -> Option<&'a GhAsset> {
     for pat in patterns {
         let mut matching: Vec<&GhAsset> = assets
@@ -154,8 +218,42 @@ mod tests {
         let out = "version: 0.9.0-dev (build 12255, commit 940a30ee3)\nbuilt with GNU 13.3.0\n";
         assert_eq!(parse_llama_build_number(out), Some(12255));
         assert_eq!(parse_llama_build_number("llama-server version: b12301 (deadbeef)"), Some(12301));
+        assert_eq!(parse_llama_build_number("PrismML llama-server prism-b12232-f702476"), Some(12232));
         assert_eq!(parse_release_tag_build("b12283"), Some(12283));
+        assert_eq!(parse_release_tag_build("prism-b12232-f702476"), Some(12232));
         assert_eq!(parse_release_tag_build("v0.9.0"), None);
+    }
+
+    #[test]
+    fn selects_prismml_tag_and_backend_specific_assets() {
+        let releases = vec![
+            GhRelease {
+                tag_name: "prism-b12232-f702476".into(),
+                html_url: "https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b12232-f702476".into(),
+                body: None,
+                assets: vec![
+                    GhAsset {
+                        name: "llama-prism-b12232-bin-ubuntu-vulkan-x64.tar.gz".into(),
+                        browser_download_url: "https://example.com/prism-vulkan.tar.gz".into(),
+                        size: 50_000_000,
+                    },
+                    GhAsset {
+                        name: "llama-prism-b12232-bin-ubuntu-cuda-12.8-x64.tar.gz".into(),
+                        browser_download_url: "https://example.com/prism-cuda.tar.gz".into(),
+                        size: 90_000_000,
+                    },
+                ],
+            },
+        ];
+
+        let sycl_pats = select_patterns_for_backend("linux", "x86_64", "sycl");
+        assert!(sycl_pats.iter().any(|p| p.contains("sycl")));
+
+        let vk_pats = select_patterns_for_backend("linux", "x86_64", "vulkan");
+        let (rel, build, asset) = select_best_release_for_repo(&releases, &vk_pats, None, true).unwrap();
+        assert_eq!(rel.tag_name, "prism-b12232-f702476");
+        assert_eq!(build, Some(12232));
+        assert_eq!(asset.name, "llama-prism-b12232-bin-ubuntu-vulkan-x64.tar.gz");
     }
 
     #[test]

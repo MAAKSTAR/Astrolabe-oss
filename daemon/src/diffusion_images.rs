@@ -27,6 +27,11 @@ pub async fn edit_images(
         size: req.size,
         steps: req.steps,
         cfg_scale: req.cfg_scale,
+        sampler: req.sampler,
+        flow_shift: req.flow_shift,
+        sigmas: req.sigmas,
+        vae_tiling: req.vae_tiling,
+        offload_to_cpu: req.offload_to_cpu,
         clip_path: None,
         vae_path: None,
         t5_path: None,
@@ -141,7 +146,8 @@ pub async fn generate_images(
     let model_name_lower = resolved_model.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is_flux = model_name_lower.contains("flux");
     let is_qwen = model_name_lower.contains("qwen");
-    let is_turbo = is_flux || is_qwen || model_name_lower.contains("turbo") || model_name_lower.contains("schnell");
+    let is_qwen_turbo = is_qwen && model_name_lower.contains("turbo");
+    let is_turbo = is_flux || is_qwen_turbo || model_name_lower.contains("turbo") || model_name_lower.contains("schnell");
 
     let size_str = req.size.as_deref().filter(|s| !s.trim().is_empty())
         .or(active_diff.resolution.as_deref().filter(|s| !s.trim().is_empty()))
@@ -154,10 +160,12 @@ pub async fn generate_images(
         }
     }
 
-    let steps_raw = req.steps.or(active_diff.steps).unwrap_or(if is_qwen { 8 } else if is_turbo { 4 } else { 20 });
-    let steps = if is_turbo && steps_raw > 10 && !is_qwen { 4 } else { steps_raw };
-    let default_cfg = if is_flux { 1.0 } else if is_turbo { 1.8 } else { 7.0 };
-    let cfg_scale = if is_flux { req.cfg_scale.unwrap_or(default_cfg) } else { req.cfg_scale.or(active_diff.cfg_scale).unwrap_or(default_cfg) };
+    // User / GUI choices take absolute priority, never clamp user-specified steps
+    let steps = req.steps
+        .or(active_diff.steps)
+        .unwrap_or(if is_qwen_turbo { 8 } else if is_qwen { 20 } else if is_turbo { 4 } else { 20 });
+    let default_cfg = if is_flux || is_qwen_turbo { 1.0 } else if is_qwen { 2.5 } else if is_turbo { 1.8 } else { 7.0 };
+    let cfg_scale = req.cfg_scale.or(active_diff.cfg_scale).unwrap_or(default_cfg);
 
     if let Some(sd_cli) = find_sd_cli_binary() {
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -194,8 +202,24 @@ pub async fn generate_images(
         if let Some(ref mask_p) = mask_path { cmd.arg("--mask").arg(mask_p); }
 
         let is_flow = is_qwen || is_flux || model_name_lower.contains("wan") || is_standalone;
-        apply_sd_sampler_arg(&mut cmd, active_diff.sampler.as_deref(), is_flow);
-        if is_qwen { cmd.arg("--sigmas").arg("qwen-image-2.1-turbo"); }
+        let sampler_choice = req.sampler.as_deref().or(active_diff.sampler.as_deref());
+        apply_sd_sampler_arg(&mut cmd, sampler_choice, is_flow);
+
+        // Apply sigmas: only if explicitly specified, or for explicit turbo models at <= 8 steps
+        if let Some(ref sig) = req.sigmas.as_deref().filter(|s| !s.trim().is_empty()) {
+            cmd.arg("--sigmas").arg(sig);
+        } else if is_qwen_turbo && steps <= 8 {
+            cmd.arg("--sigmas").arg("qwen-image-2.1-turbo");
+        }
+
+        // Apply flow-shift: respect user's GUI setting, or default to 3 for base Qwen
+        let flow_shift = req.flow_shift.or(active_diff.flow_shift);
+        if let Some(fs) = flow_shift {
+            cmd.arg("--flow-shift").arg(fs.to_string());
+        } else if is_qwen && !is_qwen_turbo {
+            cmd.arg("--flow-shift").arg("3");
+        }
+
         if let Some(ref vae) = companions.vae { cmd.arg("--vae").arg(vae); }
         if !is_qwen {
             if let Some(ref clip) = companions.clip { cmd.arg("--clip_l").arg(clip); }
@@ -203,11 +227,14 @@ pub async fn generate_images(
         } else if let Some(ref llm) = companions.llm_encoder {
             if llm.exists() { cmd.arg("--llm").arg(llm); }
         }
-        if active_diff.vae_tiling.unwrap_or(false) && (!is_qwen || width > 1024 || height > 1024) {
+
+        let vae_tiling = req.vae_tiling.or(active_diff.vae_tiling).unwrap_or(false);
+        if vae_tiling && (!is_qwen || width > 1024 || height > 1024) {
             cmd.arg("--vae-tiling");
         }
         apply_sd_flash_attn_arg(&mut cmd, req.diffusion_flash_attn.as_deref().or(active_diff.diffusion_flash_attn.as_deref()));
-        if active_diff.offload_to_cpu.unwrap_or(false) { cmd.arg("--offload-to-cpu"); }
+        let offload_to_cpu = req.offload_to_cpu.or(active_diff.offload_to_cpu).unwrap_or(false);
+        if offload_to_cpu { cmd.arg("--offload-to-cpu"); }
         if let Some(bin_dir) = sd_cli.parent() {
             let cur_ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             cmd.env("LD_LIBRARY_PATH", format!("{}:{}", bin_dir.display(), cur_ld));

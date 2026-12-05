@@ -92,6 +92,13 @@ export const LocalModelsView: React.FC<LocalModelsViewProps> = ({
     setGhostEnabled(isGhostEnabled);
   }, [isGhostEnabled]);
 
+  // Ensure local models are fetched on mount if list is currently empty
+  useEffect(() => {
+    if (localModels.length === 0 && vscodeApi) {
+      vscodeApi.postMessage({ command: 'getLocalModels' });
+    }
+  }, []);
+
   // Listen to window messages for model load progress and folder organization results
   useEffect(() => {
     const handleWindowMessage = (event: MessageEvent) => {
@@ -392,13 +399,22 @@ export const LocalModelsView: React.FC<LocalModelsViewProps> = ({
                   : 'No models match your search or filter.'}
               </p>
               {localModels.length === 0 && (
-                <button
-                  type="button"
-                  onClick={handleBrowseDir}
-                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-white/10 transition-colors cursor-pointer"
-                >
-                  Change Directory
-                </button>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRefresh}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-200 bg-zinc-800 hover:bg-zinc-700 border border-white/10 transition-colors cursor-pointer"
+                  >
+                    Refresh Models
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleBrowseDir}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-300 hover:text-white bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
+                  >
+                    Change Directory
+                  </button>
+                </div>
               )}
             </div>
           ) : (
@@ -455,14 +471,14 @@ export const LocalModelsView: React.FC<LocalModelsViewProps> = ({
                         </span>
                       )}
                       {isGhost && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/10 text-sky-400 border border-sky-500/20 shrink-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800/90 text-zinc-200 border border-white/10 shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
                           Ghost
                         </span>
                       )}
                       {isDiffusionActive && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-purple-500/10 text-purple-400 border border-purple-500/20 shrink-0">
-                          <span className="w-1.5 h-1.5 rounded-full bg-purple-400" />
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800/90 text-zinc-200 border border-white/10 shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
                           {meta.isVideo || isVideoActive ? 'Video' : 'Diffusion'}
                         </span>
                       )}

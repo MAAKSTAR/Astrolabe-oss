@@ -4,6 +4,12 @@ import * as fs from 'fs';
 import * as crypto from 'crypto';
 import { ASTChunker } from './ASTChunker';
 import { DiagnosticsService } from './DiagnosticsService';
+import {
+  isPathInsideRoot,
+  normalizeSearchIncludePattern,
+  normalizeWorkspaceAgentPath,
+  resolveSafeWorkspacePath,
+} from './workspacePath';
 
 export interface FileSystemToolsInterface {
   listDir(relativePath: string): Promise<string>;
@@ -72,14 +78,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
   }
 
   private normalizeAgentPath(p: string): string {
-    let normalized = p.replace(/\\/g, '/');
-    if (normalized.startsWith('./')) {
-      normalized = normalized.substring(2);
-    }
-    if (normalized.startsWith('.exovon-shadow/')) {
-      normalized = normalized.substring('.exovon-shadow/'.length);
-    }
-    return normalized;
+    return normalizeWorkspaceAgentPath(p, this.workspaceRoot);
   }
 
   public dispose() {
@@ -359,12 +358,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
    */
   private resolveReadPath(relativePath: string): string {
     if (this.shadowInitialized) {
-      const shadowFile = path.resolve(this.shadowPath, relativePath);
-      // Safety check MUST happen before any disk operation
-      const rel = path.relative(this.shadowPath, shadowFile);
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        throw new Error(`Access Denied: Path "${relativePath}" escapes the sandbox root.`);
-      }
+      const shadowFile = resolveSafeWorkspacePath(this.shadowPath, relativePath, this.workspaceRoot);
       if (fs.existsSync(shadowFile)) {
         return shadowFile;
       }
@@ -373,36 +367,21 @@ export class FileSystemTools implements FileSystemToolsInterface {
     if (!this.workspaceRoot) {
       throw new Error(`Error: No open workspace folder found. There is currently no open project folder in Astrolabe. Please tell the user to open a workspace folder using "Open Folder" (or File > Open Folder). Coding and file-modifying tools are disabled until a folder is open.`);
     }
-    const realPath = path.resolve(this.workspaceRoot, relativePath);
-    const relWorkspace = path.relative(this.workspaceRoot, realPath);
-    if (relWorkspace.startsWith('..') || path.isAbsolute(relWorkspace)) {
-      throw new Error(`Access Denied: Path "${relativePath}" is outside the workspace root.`);
-    }
-    return realPath;
+    return resolveSafeWorkspacePath(this.workspaceRoot, relativePath, this.workspaceRoot);
   }
 
   private resolveWritePath(relativePath: string): string {
     if (this.shadowInitialized) {
-      const shadowFile = path.resolve(this.shadowPath, relativePath);
-      const rel = path.relative(this.shadowPath, shadowFile);
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        throw new Error(`Access Denied: Path "${relativePath}" escapes the sandbox root.`);
-      }
-      return shadowFile;
+      return resolveSafeWorkspacePath(this.shadowPath, relativePath, this.workspaceRoot);
     }
     if (!this.workspaceRoot) {
       throw new Error(`Error: No open workspace folder found. There is currently no open project folder in Astrolabe. Please tell the user to open a workspace folder using "Open Folder" (or File > Open Folder). Coding and file-modifying tools are disabled until a folder is open.`);
     }
-    const realPath = path.resolve(this.workspaceRoot, relativePath);
-    const relWorkspace = path.relative(this.workspaceRoot, realPath);
-    if (relWorkspace.startsWith('..') || path.isAbsolute(relWorkspace)) {
-      throw new Error(`Access Denied: Path "${relativePath}" is outside the workspace root.`);
-    }
-    return realPath;
+    return resolveSafeWorkspacePath(this.workspaceRoot, relativePath, this.workspaceRoot);
   }
 
   /**
-   * List directory contents
+   * List directory contents strictly within the active workspace (or shadow).
    */
   public async listDir(relativePath: string): Promise<string> {
     if (!this.workspaceRoot) {
@@ -410,7 +389,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
     }
     relativePath = this.normalizeAgentPath(relativePath);
     try {
-      const realPath = path.resolve(this.workspaceRoot, relativePath);
+      const realPath = resolveSafeWorkspacePath(this.workspaceRoot, relativePath, this.workspaceRoot);
       const mergedFiles = new Map<string, { name: string; isDir: boolean; type: string }>();
 
       // Read from Real Workspace
@@ -425,7 +404,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
 
       // Merge with Shadow Workspace
       if (this.shadowInitialized) {
-        const shadowPath = path.resolve(this.shadowPath, relativePath);
+        const shadowPath = resolveSafeWorkspacePath(this.shadowPath, relativePath, this.workspaceRoot);
         if (fs.existsSync(shadowPath)) {
           const uri = vscode.Uri.file(shadowPath);
           const shadowFiles = await vscode.workspace.fs.readDirectory(uri);
@@ -441,7 +420,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
       return JSON.stringify(fileList, null, 2);
     } catch (error: any) {
       if (error.message.includes('ENOENT') || error.message.includes('EntryNotFound')) {
-        return `Directory not found: "${relativePath}".`;
+        return `Directory not found: "${relativePath}". Workspace root is "${this.workspaceRoot}".`;
       }
       return `Error listing directory: ${error.message}`;
     }
@@ -666,8 +645,9 @@ export class FileSystemTools implements FileSystemToolsInterface {
       }
       const results: Array<{ file: string; type: string; name: string; matchLines: string }> = [];
       const excludePattern = '{**/node_modules/**,**/dist/**,**/.git/**,**/out/**,**/.exovon-shadow/**}';
-      
-      const files = await vscode.workspace.findFiles(includePattern, excludePattern, 1000);
+      const resolvedPattern = normalizeSearchIncludePattern(includePattern, this.workspaceRoot);
+
+      const files = await vscode.workspace.findFiles(resolvedPattern, excludePattern, 1000);
       
       for (const file of files) {
         const ext = path.extname(file.fsPath).toLowerCase();
@@ -775,7 +755,8 @@ export class FileSystemTools implements FileSystemToolsInterface {
       } catch (_rgError) {
         // Ripgrep not available — fallback to manual file search (slower but always works)
         const excludePattern = '{**/node_modules/**,**/dist/**,**/.git/**,**/out/**,**/.exovon-shadow/**}';
-        const files = await vscode.workspace.findFiles(includePattern, excludePattern, 500);
+        const resolvedPattern = normalizeSearchIncludePattern(includePattern, this.workspaceRoot);
+        const files = await vscode.workspace.findFiles(resolvedPattern, excludePattern, 500);
 
         for (const file of files) {
           const relativeFile = path.relative(this.workspaceRoot, file.fsPath);
@@ -849,7 +830,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
       const shadowFilePath = path.resolve(this.shadowPath, relativePath);
       const realFilePath = path.resolve(this.workspaceRoot, relativePath);
 
-      if (!realFilePath.startsWith(this.workspaceRoot)) {
+      if (!isPathInsideRoot(this.workspaceRoot, realFilePath)) {
         return `Error: Resolved path "${realFilePath}" is outside workspace root.`;
       }
       

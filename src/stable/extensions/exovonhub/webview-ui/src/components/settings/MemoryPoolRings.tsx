@@ -43,9 +43,10 @@ const SinglePoolRing: React.FC<PoolRingProps> = ({
   const clampedPct = Math.max(0, Math.min(100, pctRaw));
   const strokeDashoffset = CIRCUMFERENCE * (1 - clampedPct / 100);
 
-  const headroom = typeof freeGb === 'number' && freeGb > 0 ? freeGb : totalGb;
-  const isOverflow = hasCapacity && typeof headroom === 'number' && headroom > 0 && projectedGb > headroom;
-  const isTight = !isOverflow && hasCapacity && typeof headroom === 'number' && headroom > 0 && projectedGb > headroom * 0.85;
+  // Pool overflow occurs when projected memory exceeds the total hardware pool capacity.
+  // Tight warning is when projected memory is >= 92% of the pool.
+  const isOverflow = hasCapacity && projectedGb > totalGb;
+  const isTight = !isOverflow && hasCapacity && projectedGb > totalGb * 0.92;
 
   const ringStroke = !hasCapacity
     ? '#52525b'
@@ -120,9 +121,9 @@ const SinglePoolRing: React.FC<PoolRingProps> = ({
           </span>
         </div>
 
-        {isOverflow && typeof headroom === 'number' ? (
+        {isOverflow && hasCapacity ? (
           <span className="text-[10px] text-rose-400/90 font-medium truncate">
-            Exceeds free capacity by {(projectedGb - headroom).toFixed(1)} GB
+            Exceeds pool capacity by {(projectedGb - totalGb).toFixed(1)} GB
           </span>
         ) : detail ? (
           <span className="text-[10px] text-zinc-500 truncate" title={detail}>

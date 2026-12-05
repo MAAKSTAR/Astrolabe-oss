@@ -121,6 +121,15 @@ const TOOL_NAME_MAP: Record<string, string> = {
   listtools: 'listAvailableTools',
   getavailabletools: 'listAvailableTools',
   help: 'listAvailableTools',
+  // Context compaction
+  compactcontext: 'compactContext',
+  contextcompaction: 'compactContext',
+  kvcompact: 'compactContext',
+  // Open Skills
+  useskill: 'useSkill',
+  readskill: 'useSkill',
+  loadskill: 'useSkill',
+  activateskill: 'useSkill',
 };
 
 const ICON_KEYWORD_RULES: Array<[string[], ToolIconKind]> = [
@@ -227,8 +236,9 @@ function buildToolOverrides(
     case 'viewFile':
       return { iconKind: 'readFile', actionVerb: 'Read', targetDisplay: baseFileName || rawFilePath || 'file', rawTarget: rawFilePath || baseFileName, lineInfo };
     case 'listDir': {
-      const dirTarget = String(args.relativePath || args.DirectoryPath || args.directory || args.dir || args.path || rawFilePath || '.');
-      return { iconKind: 'listDir', actionVerb: 'List', targetDisplay: truncate(dirTarget, 40), rawTarget: dirTarget, filePath: dirTarget };
+      const rawDir = String(args.relativePath || args.DirectoryPath || args.directory || args.dir || args.path || rawFilePath || '.').trim();
+      const dirDisplay = rawDir === '.' || rawDir === './' || rawDir === '' ? 'workspace root' : truncate(rawDir, 40);
+      return { iconKind: 'listDir', actionVerb: 'List', targetDisplay: dirDisplay, rawTarget: rawDir || '.', filePath: rawDir || '.' };
     }
     case 'applyPatch':
     case 'multiReplaceFileContent':
@@ -243,7 +253,7 @@ function buildToolOverrides(
     case 'deleteFile':
       return { iconKind: 'deleteFile', actionVerb: 'Delete', targetDisplay: baseFileName || rawFilePath || 'file', rawTarget: rawFilePath || baseFileName };
     case 'runCommand':
-      return { iconKind: 'terminal', actionVerb: 'Run', targetDisplay: truncate(cmdText, 35), rawTarget: cmdText, isCommand: true };
+      return { iconKind: 'terminal', actionVerb: 'Run command', targetDisplay: '', rawTarget: cmdText, isCommand: true };
     case 'sendTerminalInput': {
       const pid = String(args.processId || '');
       const typed = args.input !== undefined ? String(args.input) : '';
@@ -254,8 +264,9 @@ function buildToolOverrides(
       return { iconKind: 'terminal', actionVerb: 'Terminal Status', targetDisplay: truncate(String(args.processId || ''), 35), rawTarget: String(args.processId || '') };
     case 'grepSearch':
     case 'semanticSearch': {
-      const q = String(args.query || args.Query || args.concept || args.pattern || '');
-      return { iconKind: 'codeSearch', actionVerb: 'Search', targetDisplay: quoteTruncate(q), rawTarget: q };
+      const q = String(args.query || args.Query || args.concept || args.pattern || '').trim();
+      const targetDisplay = q === '.' || q === './' ? 'workspace root' : quoteTruncate(q);
+      return { iconKind: 'codeSearch', actionVerb: 'Search', targetDisplay, rawTarget: q };
     }
     case 'searchWeb': {
       const q = String(args.query || args.Query || '');
@@ -334,6 +345,17 @@ function buildToolOverrides(
       const cat = String(args.category || 'all').trim() || 'all';
       return { iconKind: 'toolbox', actionVerb: 'List Tools', targetDisplay: cat, rawTarget: cat };
     }
+    case 'compactContext':
+      return { iconKind: 'compact', actionVerb: 'Compacted context', targetDisplay: '', rawTarget: '' };
+    case 'useSkill': {
+      const skillName = String(args.name || args.skill || args.skillName || args.id || '').replace(/^\//, '').trim();
+      return {
+        iconKind: 'plan',
+        actionVerb: 'Skill',
+        targetDisplay: skillName ? `/${truncate(skillName, 34)}` : 'SKILL.md',
+        rawTarget: skillName || 'SKILL.md',
+      };
+    }
     default:
       return null;
   }
@@ -381,7 +403,12 @@ export function resolveToolStepMeta(input: ToolStepMetaInput): ResolvedToolStepM
 
   const matched = buildToolOverrides(canonical, args, filePath, baseFileName, lineInfo, cmdText);
   if (matched) {
-    return { ...base, canonicalToolName: canonical, ...matched };
+    return {
+      ...base,
+      canonicalToolName: canonical,
+      ...matched,
+      ...(canonical === 'compactContext' && input.targetDisplay ? { targetDisplay: input.targetDisplay, rawTarget: input.targetDisplay } : {}),
+    };
   }
 
   const rawName = input.toolName || '';

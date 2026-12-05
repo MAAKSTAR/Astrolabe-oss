@@ -2,6 +2,19 @@ import { useState, useEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
 import type { Message, ToolCall, ChatThread } from './types'
 import { ChatScreen, inferModelKind } from './components/ChatScreen'
+import {
+  resolveSavedModelPreference,
+  type ModelPreferencesMap,
+} from './components/settings/modelPreferencesClient'
+import {
+  clampReasoningSelection,
+  getReasoningCapabilities,
+  normalizeReasoningEffort,
+  normalizeReasoningMode,
+  type DaemonReasoningCapabilities,
+  type ReasoningEffort,
+  type ReasoningMode,
+} from './utils/reasoningSupport'
 import { ChatHistoryDrawer } from './components/ChatHistoryDrawer'
 import { CortexCanvas } from './components/CortexCanvas'
 import { HubScreen } from './components/HubScreen'
@@ -9,6 +22,7 @@ import { getVsCodeApi } from './vscodeApi'
 import { buildEffectiveHistory, type ContextFileItem } from './utils/dragDropContext'
 import { computeThreadTokenStats } from './utils/threadTokenStats'
 import { resolveToolStepMeta } from './utils/toolStepMetadata'
+import type { SkillSummary } from './utils/slashCommandMatch'
 
 import { MotionStudioPanel } from './components/MotionStudioPanel'
 
@@ -24,6 +38,7 @@ type LocalModelEntry = {
   relative_path?: string;
   component_role?: string | null;
   model_family?: string;
+  reasoning_capabilities?: DaemonReasoningCapabilities | null;
 };
 
 type ExtendedMessage = Message & {
@@ -130,6 +145,68 @@ export default function App() {
   // Local & Agent Context Window State
   const [currentContextTokens, setCurrentContextTokens] = useState<number>(0);
   const [maxContextTokens, setMaxContextTokens] = useState<number>(8192);
+  const [modelPreferences, setModelPreferences] = useState<ModelPreferencesMap>({});
+  const [activeReasoningCapabilities, setActiveReasoningCapabilities] = useState<DaemonReasoningCapabilities | null>(null);
+  const [reasoningMode, setReasoningMode] = useState<ReasoningMode>('auto');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
+  const [discoveredSkills, setDiscoveredSkills] = useState<SkillSummary[]>([]);
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+
+  const stripBaseLower = (val?: string) =>
+    String(val || '')
+      .replace(/^(local|diffusion|vision|video|music|audio):/i, '')
+      .split(/[\\/]/)
+      .pop()
+      ?.toLowerCase() || '';
+
+  const effectiveActiveModel = selectedModel || (activeLocalModel ? `local:${activeLocalModel}` : '');
+  const matchedLocalModel = availableLocalModels.find((m) => {
+    const cleanTarget = stripBaseLower(effectiveActiveModel);
+    return (
+      Boolean(cleanTarget) &&
+      (m.id === effectiveActiveModel ||
+        stripBaseLower(m.id) === cleanTarget ||
+        stripBaseLower(m.name) === cleanTarget)
+    );
+  });
+  const reasoningCapabilities = getReasoningCapabilities(
+    effectiveActiveModel,
+    matchedLocalModel
+      ? {
+          architecture: matchedLocalModel.architecture,
+          name: matchedLocalModel.name,
+          modality: matchedLocalModel.modality,
+          model_family: matchedLocalModel.model_family,
+          reasoning_capabilities:
+            matchedLocalModel.reasoning_capabilities ??
+            (stripBaseLower(activeLocalModel) === stripBaseLower(effectiveActiveModel)
+              ? activeReasoningCapabilities
+              : undefined),
+        }
+      : stripBaseLower(activeLocalModel) === stripBaseLower(effectiveActiveModel) &&
+          activeReasoningCapabilities
+        ? { reasoning_capabilities: activeReasoningCapabilities }
+        : undefined,
+  );
+
+  useEffect(() => {
+    const pref = resolveSavedModelPreference(modelPreferences, effectiveActiveModel, activeLocalModel);
+    const clamped = clampReasoningSelection(
+      normalizeReasoningMode(pref?.reasoningMode),
+      normalizeReasoningEffort(pref?.reasoningEffort),
+      reasoningCapabilities,
+    );
+    setReasoningMode(clamped.mode);
+    setReasoningEffort(clamped.effort);
+  }, [
+    effectiveActiveModel,
+    activeLocalModel,
+    modelPreferences,
+    reasoningCapabilities.supported,
+    reasoningCapabilities.canToggle,
+    reasoningCapabilities.modes.join(','),
+    reasoningCapabilities.efforts.join(','),
+  ]);
 
   useEffect(() => {
     // Fetch initial quota and live engine settings state
@@ -376,8 +453,52 @@ export default function App() {
           if (message.ctx_size) {
             setMaxContextTokens(message.ctx_size);
           }
+          if ('activeReasoningCapabilities' in message) {
+            setActiveReasoningCapabilities(message.activeReasoningCapabilities || null);
+          }
+          if (message.modelPreferences && typeof message.modelPreferences === 'object') {
+            setModelPreferences(message.modelPreferences);
+          }
+          if (Array.isArray(message.discoveredSkills)) {
+            setDiscoveredSkills(message.discoveredSkills);
+          }
           break;
         }
+
+        case 'skillsUpdated':
+          if (Array.isArray(message.discoveredSkills)) {
+            setDiscoveredSkills(message.discoveredSkills);
+          }
+          if (message.createdSkillId) {
+            setSelectedSkills(prev => (
+              prev.includes(message.createdSkillId) || prev.length >= 5
+                ? prev
+                : [...prev, message.createdSkillId]
+            ));
+          }
+          break;
+
+        case 'modelPreferencesUpdated':
+          if (message.modelPreferences && typeof message.modelPreferences === 'object') {
+            setModelPreferences(message.modelPreferences);
+          }
+          break;
+
+        case 'contextFilesPicked':
+          if (Array.isArray(message.files) && message.files.length > 0) {
+            setSelectedContextFiles(prev => {
+              const next = [...prev];
+              for (const f of message.files) {
+                const filePath = String(f.path || f.name || '').trim();
+                const fileName = String(f.name || filePath.split(/[\\/]/).pop() || filePath).trim();
+                if (!filePath || next.some(existing => existing.path === filePath)) continue;
+                if (next.length >= 5) break;
+                next.push({ name: fileName, path: filePath, type: 'file' });
+              }
+              return next;
+            });
+          }
+          break;
 
         case 'imageGeneratingStart':
           setIsAgentThinking(true);
@@ -473,6 +594,9 @@ export default function App() {
           if (message.ctx_size) {
             setMaxContextTokens(message.ctx_size);
           }
+          if ('activeReasoningCapabilities' in message) {
+            setActiveReasoningCapabilities(message.activeReasoningCapabilities || null);
+          }
           break;
 
         case 'modelUnloaded':
@@ -533,6 +657,7 @@ export default function App() {
                 message.text.includes('checkpoint safety') ||
                 message.text.includes('Response delivered') ||
                 message.text.includes('permanent project memory') ||
+                message.text.includes('Failed to update project memory') ||
                 message.text.includes('Extracting permanent') ||
                 message.text.includes('Task completed successfully') ||
                 message.text.includes('Initializing isolated') ||
@@ -599,9 +724,13 @@ export default function App() {
           });
           break;
 
-        case 'agentMetrics':
-          if (message.metrics?.prompt_tokens) {
-            setCurrentContextTokens(message.metrics.prompt_tokens);
+        case 'agentMetrics': {
+          const nextActiveCtx = Math.max(
+            Number(message.metrics?.total_tokens || 0),
+            Number(message.metrics?.prompt_tokens || 0),
+          );
+          if (nextActiveCtx > 0) {
+            setCurrentContextTokens(prev => Math.max(prev, nextActiveCtx));
           }
           if (!message.messageId) break;
           setMessages(prev => {
@@ -625,14 +754,154 @@ export default function App() {
             return copy;
           });
           break;
+        }
 
-        case 'contextCompactingStart':
+        case 'contextCompactingStart': {
           setIsCompactingContext(true);
+          const compactionId = message.compactionId || generateMessageId('ctx-compact');
+          setMessages(prev => {
+            if (prev.some(m => m.id === compactionId)) return prev;
+            const startMsg: Message = {
+              id: compactionId,
+              sender: 'agent',
+              text: '',
+              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              timeline: [
+                { id: `${compactionId}-think`, type: 'think', status: 'running', title: 'Think', content: '' },
+                { id: `${compactionId}-tool`, type: 'tool', toolName: 'compactContext', iconKind: 'compact', status: 'running', title: 'Compacting context…', output: '' },
+              ],
+            };
+            return [...prev, startMsg];
+          });
           break;
+        }
 
-        case 'contextCompactionFailed':
-          setIsCompactingContext(false);
+        case 'contextCompactionProgress': {
+          const chunkText = typeof message.text === 'string' ? message.text : '';
+          if (!chunkText) break;
+          setMessages(prev => {
+            const copy = [...prev];
+            let targetIdx = message.compactionId
+              ? copy.findIndex(m => m.id === message.compactionId)
+              : -1;
+            if (targetIdx === -1) {
+              for (let i = copy.length - 1; i >= 0; i--) {
+                if (copy[i].timeline?.some(e => e.toolName === 'compactContext' && e.status === 'running')) {
+                  targetIdx = i;
+                  break;
+                }
+              }
+            }
+            if (targetIdx === -1) return prev;
+            const targetMsg = copy[targetIdx];
+            const timeline = [...(targetMsg.timeline || [])];
+            const thinkIdx = timeline.findIndex(e => e.type === 'think');
+            const toolIdx = timeline.findIndex(e => e.toolName === 'compactContext');
+
+            if (message.kind === 'reasoning') {
+              if (thinkIdx !== -1) {
+                timeline[thinkIdx] = {
+                  ...timeline[thinkIdx],
+                  status: 'running',
+                  content: (timeline[thinkIdx].content || '') + chunkText,
+                };
+              } else {
+                timeline.unshift({
+                  id: `${targetMsg.id}-think`,
+                  type: 'think',
+                  status: 'running',
+                  title: 'Think',
+                  content: chunkText,
+                });
+              }
+            } else if (message.kind === 'output') {
+              if (thinkIdx !== -1) {
+                if (String(timeline[thinkIdx].content || '').trim()) {
+                  timeline[thinkIdx] = { ...timeline[thinkIdx], status: 'success' };
+                } else {
+                  timeline.splice(thinkIdx, 1);
+                }
+              }
+              const nextToolIdx = timeline.findIndex(e => e.toolName === 'compactContext');
+              if (nextToolIdx !== -1) {
+                timeline[nextToolIdx] = {
+                  ...timeline[nextToolIdx],
+                  status: 'running',
+                  output: (timeline[nextToolIdx].output || '') + chunkText,
+                };
+              } else if (toolIdx === -1) {
+                timeline.push({
+                  id: `${targetMsg.id}-tool`,
+                  type: 'tool',
+                  toolName: 'compactContext',
+                  iconKind: 'compact',
+                  status: 'running',
+                  title: 'Compacting context…',
+                  output: chunkText,
+                });
+              }
+            }
+            copy[targetIdx] = { ...targetMsg, timeline };
+            return copy;
+          });
           break;
+        }
+
+        case 'contextCompactionFailed': {
+          setIsCompactingContext(false);
+          setMessages(prev => {
+            const copy = [...prev];
+            let targetIdx = message.compactionId
+              ? copy.findIndex(m => m.id === message.compactionId)
+              : -1;
+            if (targetIdx === -1) {
+              for (let i = copy.length - 1; i >= 0; i--) {
+                if (copy[i].timeline?.some(e => e.toolName === 'compactContext' && e.status === 'running')) {
+                  targetIdx = i;
+                  break;
+                }
+              }
+            }
+            if (targetIdx === -1) return prev;
+            const targetMsg = copy[targetIdx];
+            const timeline = [...(targetMsg.timeline || [])];
+            const thinkIdx = timeline.findIndex(e => e.type === 'think');
+            if (thinkIdx !== -1) {
+              const mergedThought = String(timeline[thinkIdx].content || message.reasoningSummary || '').trim();
+              if (mergedThought) {
+                timeline[thinkIdx] = { ...timeline[thinkIdx], content: mergedThought, status: 'success' };
+              } else {
+                timeline.splice(thinkIdx, 1);
+              }
+            } else if (message.reasoningSummary?.trim()) {
+              timeline.unshift({
+                id: `${targetMsg.id}-think`,
+                type: 'think',
+                status: 'success',
+                title: 'Think',
+                content: message.reasoningSummary.trim(),
+              });
+            }
+            const toolIdx = timeline.findIndex(e => e.toolName === 'compactContext');
+            const errText = message.error || 'Failed to compact context.';
+            if (toolIdx !== -1) {
+              timeline[toolIdx] = { ...timeline[toolIdx], status: 'failed', title: 'Compacted context', output: errText };
+            } else {
+              timeline.push({
+                id: `${targetMsg.id}-tool`,
+                type: 'tool',
+                toolName: 'compactContext',
+                iconKind: 'compact',
+                status: 'failed',
+                title: 'Compacted context',
+                output: errText,
+              });
+            }
+            copy[targetIdx] = { ...targetMsg, timeline, endTime: Date.now() };
+            return copy;
+          });
+          break;
+        }
 
         case 'contextCleared':
           setIsCompactingContext(false);
@@ -661,19 +930,79 @@ export default function App() {
             setCurrentContextTokens(message.estimatedTokens);
           }
           if (message.compactedSummary) {
+            const before = typeof message.beforeTokens === 'number' ? message.beforeTokens : 0;
+            const after = typeof message.afterTokens === 'number' ? message.afterTokens : 0;
+            const saved = Math.max(0, before - after);
+            const targetDisplay = before && after
+              ? `~${before.toLocaleString()} → ~${after.toLocaleString()} tokens${saved > 0 ? ` (-${saved.toLocaleString()})` : ''}`
+              : undefined;
             setMessages(prev => {
+              const copy = [...prev];
+              let targetIdx = message.compactionId
+                ? copy.findIndex(m => m.id === message.compactionId)
+                : -1;
+              if (targetIdx === -1) {
+                for (let i = copy.length - 1; i >= 0; i--) {
+                  if (copy[i].timeline?.some(e => e.toolName === 'compactContext' && e.status === 'running')) {
+                    targetIdx = i;
+                    break;
+                  }
+                }
+              }
+              const baseId = message.compactionId || generateMessageId('ctx-compact');
+              const existingTimeline = targetIdx !== -1 ? [...(copy[targetIdx].timeline || [])] : [];
+              const thinkIdx = existingTimeline.findIndex(e => e.type === 'think');
+              if (thinkIdx !== -1) {
+                const thought = String(existingTimeline[thinkIdx].content || message.reasoningSummary || '').trim();
+                if (thought) {
+                  existingTimeline[thinkIdx] = { ...existingTimeline[thinkIdx], content: thought, status: 'success' };
+                } else {
+                  existingTimeline.splice(thinkIdx, 1);
+                }
+              } else if (message.reasoningSummary?.trim()) {
+                existingTimeline.unshift({
+                  id: `${baseId}-think`,
+                  type: 'think',
+                  status: 'success',
+                  title: 'Think',
+                  content: message.reasoningSummary.trim(),
+                });
+              }
+              const toolIdx = existingTimeline.findIndex(e => e.toolName === 'compactContext');
+              const finalToolStep = {
+                id: toolIdx !== -1 ? existingTimeline[toolIdx].id : `${baseId}-tool`,
+                type: 'tool' as const,
+                toolName: 'compactContext',
+                iconKind: 'compact' as const,
+                status: 'success' as const,
+                title: 'Compacted context',
+                targetDisplay,
+                output: message.compactedSummary,
+              };
+              if (toolIdx !== -1) {
+                existingTimeline[toolIdx] = finalToolStep;
+              } else {
+                existingTimeline.push(finalToolStep);
+              }
               const compactMsg: Message = {
-                id: generateMessageId('ctx-compact'),
-                sender: 'agent',
+                ...(targetIdx !== -1 ? copy[targetIdx] : {
+                  id: baseId,
+                  sender: 'agent' as const,
+                  timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                }),
                 text: message.compactedSummary,
-                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
                 contextMarkerType: 'compacted',
                 beforeTokens: message.beforeTokens,
                 afterTokens: message.afterTokens,
+                timeline: existingTimeline,
                 endTime: Date.now(),
-                isHistory: true,
+                isHistory: false,
               };
-              return [...prev, compactMsg];
+              if (targetIdx !== -1) {
+                copy[targetIdx] = compactMsg;
+                return copy;
+              }
+              return [...copy, compactMsg];
             });
           }
           break;
@@ -698,11 +1027,13 @@ export default function App() {
               const existingSaved = targetMsg.autoCompaction?.savedTokens || 0;
               const compactStep = {
                 id: compactStepId,
-                type: 'log' as const,
+                type: 'tool' as const,
+                toolName: 'compactContext',
                 status: 'success' as const,
                 iconKind: 'compact' as const,
-                title: `KV Compacted (~${beforeT.toLocaleString()} → ~${afterT.toLocaleString()} tokens · -${savedT.toLocaleString()} freed)`,
-                content: message.text || `Agent auto-compacted older context (~${beforeT.toLocaleString()} → ~${afterT.toLocaleString()} tokens).`,
+                title: 'Compacted context',
+                targetDisplay: `~${beforeT.toLocaleString()} → ~${afterT.toLocaleString()} tokens${savedT > 0 ? ` (-${savedT.toLocaleString()})` : ''}`,
+                output: message.text || `Agent auto-compacted older context (~${beforeT.toLocaleString()} → ~${afterT.toLocaleString()} tokens).`,
               };
               if (existingIdx !== -1) {
                 timeline[existingIdx] = compactStep;
@@ -731,12 +1062,17 @@ export default function App() {
             const targetIdx = copy.findIndex(m => m.id === message.messageId);
             if (targetIdx !== -1) {
               const lastMsg = copy[targetIdx];
-              const rawStream = (lastMsg.rawStream || '') + message.text;
-              
+              const chunkText = String(message.text || '');
               const timeline = [...(lastMsg.timeline || [])];
               let lastEvent = timeline[timeline.length - 1];
-              
-              if (!lastEvent || lastEvent.type !== 'think' || lastEvent.status !== 'running') {
+              const hasOpenThink = Boolean(lastEvent && lastEvent.type === 'think' && lastEvent.status === 'running');
+
+              if (!hasOpenThink && !chunkText.trim()) {
+                return prev;
+              }
+
+              const rawStream = (lastMsg.rawStream || '') + chunkText;
+              if (!hasOpenThink) {
                 lastEvent = {
                   id: 'think-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
                   type: 'think',
@@ -745,13 +1081,70 @@ export default function App() {
                   content: ''
                 };
                 timeline.push(lastEvent);
+              } else {
+                lastEvent = { ...lastEvent };
+                timeline[timeline.length - 1] = lastEvent;
               }
-              lastEvent.content += message.text;
+              lastEvent.content += chunkText;
 
               copy[targetIdx] = {
                 ...lastMsg,
                 rawStream,
-                timeline
+                timeline,
+                endTime: undefined,
+              };
+            }
+            return copy;
+          });
+          break;
+
+        case 'agentAnswerChunk':
+          setIsPreempting(false);
+          if (!message.messageId || !message.text) break;
+          setMessages(prev => {
+            const copy = [...prev];
+            const targetIdx = copy.findIndex(m => m.id === message.messageId);
+            if (targetIdx !== -1) {
+              const lastMsg = copy[targetIdx];
+              const chunk = String(message.text);
+              const timeline = [...(lastMsg.timeline || [])];
+              for (let i = timeline.length - 1; i >= 0; i--) {
+                if (timeline[i].type === 'think' && timeline[i].status === 'running') {
+                  if (!String(timeline[i].content || '').trim()) {
+                    timeline.splice(i, 1);
+                  } else {
+                    timeline[i] = { ...timeline[i], status: 'success' };
+                  }
+                }
+              }
+
+              const lastItem = timeline[timeline.length - 1];
+              let nextFlatText = lastMsg.text || '';
+              if (lastItem && lastItem.type === 'text' && lastItem.status === 'running') {
+                timeline[timeline.length - 1] = {
+                  ...lastItem,
+                  content: (lastItem.content || '') + chunk,
+                };
+                nextFlatText += chunk;
+              } else if (chunk.trim().length > 0) {
+                timeline.push({
+                  id: 'text-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
+                  type: 'text',
+                  status: 'running',
+                  content: chunk,
+                });
+                const needsGap =
+                  nextFlatText.length > 0 &&
+                  !/\s$/.test(nextFlatText) &&
+                  !/^\s/.test(chunk);
+                nextFlatText = nextFlatText + (needsGap ? '\n\n' : '') + chunk;
+              }
+
+              copy[targetIdx] = {
+                ...lastMsg,
+                text: nextFlatText,
+                timeline,
+                endTime: undefined,
               };
             }
             return copy;
@@ -789,17 +1182,50 @@ export default function App() {
 
               const timeline = [...(lastMsg.timeline || [])];
               
-              // Remove the last think block if it was just the final answer
+              // Remove the last think block ONLY if empty or overlapping with final answer
               if (timeline.length > 0 && timeline[timeline.length - 1].type === 'think') {
-                 timeline.pop();
+                const lastThinkTrimmed = String(timeline[timeline.length - 1].content || '').trim();
+                if (!lastThinkTrimmed || (cleanedText && (lastThinkTrimmed === cleanedText || lastThinkTrimmed.includes(cleanedText)))) {
+                  timeline.pop();
+                } else if (timeline[timeline.length - 1].status === 'running') {
+                  timeline[timeline.length - 1] = { ...timeline[timeline.length - 1], status: 'success' };
+                }
               }
+
+              // Finalize or append chronological text segment in timeline
+              const lastItem = timeline[timeline.length - 1];
+              const hasExistingText = timeline.some(e => e.type === 'text' && String(e.content || '').trim().length > 0);
+              const isGenericFallback = /^I have completed the (requested|operations)/i.test(cleanedText);
+
+              if (lastItem && lastItem.type === 'text' && lastItem.status === 'running') {
+                const resolved = cleanedText && !isGenericFallback ? cleanedText : (lastItem.content || cleanedText);
+                if (!String(resolved || '').trim()) {
+                  timeline.pop();
+                } else {
+                  timeline[timeline.length - 1] = { ...lastItem, status: 'success', content: resolved };
+                }
+              } else if (cleanedText && !(hasExistingText && isGenericFallback)) {
+                const lastTextEntry = [...timeline].reverse().find(e => e.type === 'text');
+                if (!lastTextEntry || String(lastTextEntry.content || '').trim() !== cleanedText) {
+                  timeline.push({
+                    id: 'text-final-' + Date.now() + '-' + Math.random().toString(36).substr(2, 6),
+                    type: 'text',
+                    status: 'success',
+                    content: cleanedText,
+                  });
+                }
+              }
+
+              const textSegments = timeline
+                .filter(e => e.type === 'text' && String(e.content || '').trim().length > 0)
+                .map(e => String(e.content || '').trim());
+              const finalJoinedText = textSegments.length > 0 ? textSegments.join('\n\n') : cleanedText;
 
               copy[targetIdx] = {
                 ...lastMsg,
                 isGeneratingImage: false,
-                text: cleanedText,
+                text: finalJoinedText,
                 timeline,
-                endTime: Date.now(),
                 ...(message.generatedMediaUrl ? {
                   generatedMediaUrl: message.generatedMediaUrl,
                   generatedMediaType: message.generatedMediaType,
@@ -891,7 +1317,9 @@ export default function App() {
                 }
                 if (msgCopy.timeline) {
                   msgCopy.timeline = msgCopy.timeline.map(e => {
-                    if (e.status === 'running') return { ...e, status: 'stopped' };
+                    if (e.status === 'running') {
+                      return { ...e, status: 'stopped', ...(e.isPreparing ? { isPreparing: false } : {}) };
+                    }
                     return e;
                   });
                 }
@@ -913,16 +1341,17 @@ export default function App() {
           setStopClicks(0);
           setMessages(prev => {
             const copy = [...prev];
+            const lastAgentIdx = copy.map(m => m.sender).lastIndexOf('agent');
             // Sweep ALL messages to force any stuck 'running' states to clean final states
-            let updated = false;
             for (let i = 0; i < copy.length; i++) {
               if (copy[i].sender === 'agent') {
+                let msgUpdated = false;
                 const msgCopy = { ...copy[i] };
                 const wasCancelled = Boolean(msgCopy.isCancelled);
                 if (msgCopy.toolCalls) {
                   msgCopy.toolCalls = msgCopy.toolCalls.map(t => {
                     if (t.status === 'running') {
-                      updated = true;
+                      msgUpdated = true;
                       return { ...t, status: wasCancelled ? 'stopped' : 'failed' };
                     }
                     return t;
@@ -931,7 +1360,7 @@ export default function App() {
                 if (msgCopy.planSteps) {
                   msgCopy.planSteps = msgCopy.planSteps.map(p => {
                     if (p.status === 'running') {
-                      updated = true;
+                      msgUpdated = true;
                       return { ...p, status: wasCancelled ? 'stopped' : 'success' };
                     }
                     return p;
@@ -940,13 +1369,21 @@ export default function App() {
                 if (msgCopy.timeline) {
                   msgCopy.timeline = msgCopy.timeline.map(e => {
                     if (e.status === 'running') {
-                      updated = true;
-                      return { ...e, status: wasCancelled ? 'stopped' : (e.type === 'think' ? 'success' : 'failed') };
+                      msgUpdated = true;
+                      return {
+                        ...e,
+                        status: wasCancelled ? 'stopped' : (e.type === 'think' || e.type === 'text' ? 'success' : 'failed'),
+                        ...(e.isPreparing ? { isPreparing: false } : {}),
+                      };
                     }
                     return e;
                   });
                 }
-                if (updated) copy[i] = msgCopy;
+                if ((i === lastAgentIdx || (message.messageId && msgCopy.id === message.messageId)) && !msgCopy.endTime) {
+                  msgCopy.endTime = Date.now();
+                  msgUpdated = true;
+                }
+                if (msgUpdated) copy[i] = msgCopy;
               }
             }
             return copy;
@@ -998,6 +1435,67 @@ export default function App() {
           );
           break;
 
+        case 'agentToolPreparing':
+          setIsPreempting(false);
+          setIsAgentThinking(true);
+          if (!message.messageId || !message.streamToolKey) break;
+          setMessages(prev => {
+            const copy = [...prev];
+            const targetIdx = copy.findIndex(m => m.id === message.messageId);
+            if (targetIdx !== -1) {
+              const lastMsg = copy[targetIdx];
+              const timeline = [...(lastMsg.timeline || [])];
+
+              const lastEvent = timeline[timeline.length - 1];
+              if (lastEvent && (lastEvent.type === 'think' || lastEvent.type === 'text') && lastEvent.status === 'running') {
+                if (!String(lastEvent.content || '').trim()) {
+                  timeline.pop();
+                } else {
+                  timeline[timeline.length - 1] = { ...lastEvent, status: 'success' };
+                }
+              }
+
+              const prepId = `prep-${message.streamToolKey}`;
+              const stepMeta = resolveToolStepMeta({
+                type: 'tool',
+                toolName: message.toolName || '',
+                content: message.partialTarget ? JSON.stringify({ path: message.partialTarget }) : '',
+              });
+              const existingIdx = timeline.findIndex(e => e.id === prepId);
+              const prepTargetDisplay = stepMeta.isCommand
+                ? ''
+                : (message.partialTarget || stepMeta.targetDisplay);
+              if (existingIdx !== -1) {
+                const existing = timeline[existingIdx];
+                timeline[existingIdx] = {
+                  ...existing,
+                  toolName: message.toolName || existing.toolName,
+                  iconKind: stepMeta.iconKind,
+                  actionVerb: stepMeta.actionVerb,
+                  targetDisplay: stepMeta.isCommand ? '' : (message.partialTarget || existing.targetDisplay || stepMeta.targetDisplay),
+                  bytesStreamed: typeof message.bytesStreamed === 'number' ? message.bytesStreamed : existing.bytesStreamed,
+                };
+              } else {
+                timeline.push({
+                  id: prepId,
+                  type: 'tool',
+                  status: 'running',
+                  isPreparing: true,
+                  title: `${stepMeta.actionVerb} ${prepTargetDisplay || ''}`.trim(),
+                  iconKind: stepMeta.iconKind,
+                  actionVerb: stepMeta.actionVerb,
+                  targetDisplay: prepTargetDisplay,
+                  bytesStreamed: typeof message.bytesStreamed === 'number' ? message.bytesStreamed : 0,
+                  toolName: message.toolName,
+                });
+              }
+
+              copy[targetIdx] = { ...lastMsg, timeline, endTime: undefined };
+            }
+            return copy;
+          });
+          break;
+
         case 'agentToolStart':
           setIsPreempting(false);
           setIsAgentThinking(true);
@@ -1017,10 +1515,14 @@ export default function App() {
               
               const timeline = [...(lastMsg.timeline || [])];
               
-              // If there was a running think block, mark it success
+              // If there was a running think or text block, seal it before pushing the tool call
               const lastEvent = timeline[timeline.length - 1];
-              if (lastEvent && lastEvent.type === 'think' && lastEvent.status === 'running') {
-                timeline[timeline.length - 1] = { ...lastEvent, status: 'success' };
+              if (lastEvent && (lastEvent.type === 'think' || lastEvent.type === 'text') && lastEvent.status === 'running') {
+                if (!String(lastEvent.content || '').trim()) {
+                  timeline.pop();
+                } else {
+                  timeline[timeline.length - 1] = { ...lastEvent, status: 'success' };
+                }
               }
               
               const stepMeta = resolveToolStepMeta({
@@ -1030,10 +1532,23 @@ export default function App() {
               });
               const toolTitle = `${stepMeta.actionVerb} ${stepMeta.targetDisplay}`.trim();
 
-              timeline.push({
+              const runningPrepIndices = timeline
+                .map((e, i) => (e.isPreparing && e.status === 'running' ? i : -1))
+                .filter(i => i !== -1);
+              let prepIdx = runningPrepIndices.find(i => {
+                const prepTool = timeline[i].toolName;
+                if (prepTool && prepTool === message.toolName) return true;
+                return resolveToolStepMeta({ type: 'tool', toolName: prepTool }).canonicalToolName === stepMeta.canonicalToolName;
+              });
+              if (prepIdx === undefined && runningPrepIndices.length === 1) {
+                prepIdx = runningPrepIndices[0];
+              }
+
+              const nextToolEvent = {
                 id: message.toolId,
-                type: 'tool',
-                status: 'running',
+                type: 'tool' as const,
+                status: 'running' as const,
+                isPreparing: false,
                 title: toolTitle,
                 iconKind: stepMeta.iconKind,
                 actionVerb: stepMeta.actionVerb,
@@ -1041,13 +1556,21 @@ export default function App() {
                 lineInfo: stepMeta.lineInfo,
                 filePath: stepMeta.filePath,
                 content: message.toolArgs,
-                toolName: message.toolName
-              });
+                toolName: message.toolName,
+                bytesStreamed: undefined,
+              };
+
+              if (prepIdx !== undefined) {
+                timeline[prepIdx] = nextToolEvent;
+              } else {
+                timeline.push(nextToolEvent);
+              }
 
               copy[targetIdx] = {
                 ...lastMsg,
                 toolCalls: [...existingTools, newTool],
-                timeline
+                timeline,
+                endTime: undefined,
               };
             }
             return copy;
@@ -1338,9 +1861,11 @@ export default function App() {
     if (!hasCompactableContent) return;
 
     const effectiveModel = selectedModel || (activeDiffusionModel && !activeLocalModel ? `diffusion:${activeDiffusionModel}` : (activeLocalModel ? `local:${activeLocalModel}` : ''));
+    const compactionId = generateMessageId('ctx-compact');
     setIsCompactingContext(true);
     vscodeApi.postMessage({
       command: 'compactContext',
+      compactionId,
       threadId: activeThreadIdRef.current,
       model: effectiveModel || undefined,
       maxContextTokens,
@@ -1372,8 +1897,25 @@ export default function App() {
   // Action: User submits prompt in Chat
   const handleSendMessage = (textToSend?: string) => {
     const rawPrompt = textToSend || inputValue;
-    if ((!rawPrompt.trim() && attachedImages.length === 0 && selectedContextFiles.length === 0) || isAgentThinking) return;
-    const promptText = rawPrompt.trim() || (selectedContextFiles.length > 0 ? 'Inspect and analyze the attached context file(s).' : '');
+    const trimmedRaw = rawPrompt.trim();
+    if (trimmedRaw === '/compact' && !isAgentThinking) {
+      setInputValue('');
+      handleCompactContext();
+      return;
+    }
+    if (trimmedRaw === '/clear' && !isAgentThinking) {
+      setInputValue('');
+      handleClearContext();
+      return;
+    }
+    if ((!trimmedRaw && attachedImages.length === 0 && selectedContextFiles.length === 0 && selectedSkills.length === 0) || isAgentThinking) return;
+    const promptText =
+      trimmedRaw ||
+      (selectedSkills.length > 0
+        ? `Apply active skill${selectedSkills.length > 1 ? 's' : ''}: ${selectedSkills.map(s => `/${s}`).join(', ')}.`
+        : selectedContextFiles.length > 0
+          ? 'Inspect and analyze the attached context file(s).'
+          : '');
 
     // Ensure active thread ID exists synchronously so no messages are dropped
     let currentThreadId = activeThreadId;
@@ -1386,9 +1928,10 @@ export default function App() {
     const userMsgId = generateMessageId('user');
     const agentId = generateMessageId('agent');
 
-    // Capture attachments and effective compacted/un-cleared history before updating DOM
+    // Capture attachments, tagged skills, and effective compacted/un-cleared history before updating DOM
     const imagesToSubmit = [...attachedImages];
     const filesToSubmit = [...selectedContextFiles];
+    const skillsToSubmit = Array.from(new Set([...selectedSkills]));
     const { previousMessages: effectiveHistory } = buildEffectiveHistory(messagesRef.current);
 
     const userMsg: Message = {
@@ -1397,6 +1940,7 @@ export default function App() {
       text: promptText,
       images: imagesToSubmit,
       contextFiles: filesToSubmit.length > 0 ? filesToSubmit.map(f => f.name) : undefined,
+      skills: skillsToSubmit.length > 0 ? skillsToSubmit : undefined,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
 
@@ -1407,6 +1951,7 @@ export default function App() {
       setInputValue('');
       setAttachedImages([]);
       setSelectedContextFiles([]);
+      setSelectedSkills([]);
       setIsAgentThinking(true);
 
       // Append initial agent response structure WITHOUT hardcoded plans
@@ -1445,7 +1990,11 @@ export default function App() {
         resolution: isDiff ? (activeDiffusionResolution || undefined) : undefined,
         prompt: promptText,
         contextFiles: filesToSubmit.map(f => f.path || f.name),
+        skills: skillsToSubmit,
+        planLevel,
         images: imagesToSubmit,
+        reasoningMode,
+        reasoningEffort,
         messageId: agentId,
         threadId: currentThreadId,
         messages: effectiveHistory
@@ -1479,81 +2028,49 @@ export default function App() {
     <div className="h-screen overflow-hidden bg-transparent flex flex-col px-1.5 min-[360px]:px-3 py-2 min-[360px]:py-2.5 relative font-sans">
 
       {/* NATIVE NAVIGATION TABS */}
-      <nav role="tablist" aria-label="Main Navigation" className="flex items-center justify-between bg-[#141416] p-0.5 min-[360px]:p-1 rounded-xl mb-2 min-[360px]:mb-2.5 text-[11px] min-[360px]:text-xs select-none border border-white/10 shadow-sm min-w-0">
-        <div className="flex-1 flex items-center gap-0.5 min-w-0 overflow-x-auto no-scrollbar">
-          <button
-            role="tab"
-            aria-selected={activeTab === 'agent'}
-            aria-controls="tabpanel-agent"
-            onClick={() => setActiveTab('agent')}
-            className={`flex-1 min-w-fit py-1 min-[360px]:py-1.5 px-1 min-[360px]:px-2 font-semibold transition-all duration-150 rounded-lg text-center whitespace-nowrap ${
-              activeTab === 'agent'
-                ? 'bg-[#26262a] text-white font-bold shadow-sm border border-white/10'
-                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-            }`}
-          >
-            Agent
-          </button>
-          
-          <button
-            role="tab"
-            aria-selected={activeTab === 'cortex'}
-            aria-controls="tabpanel-cortex"
-            onClick={() => setActiveTab('cortex')}
-            className={`flex-1 min-w-fit py-1 min-[360px]:py-1.5 px-1 min-[360px]:px-2 font-semibold transition-all duration-150 rounded-lg text-center whitespace-nowrap ${
-              activeTab === 'cortex'
-                ? 'bg-[#26262a] text-white font-bold shadow-sm border border-white/10'
-                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-            }`}
-          >
-            Cortex
-          </button>
-
-          <button
-            role="tab"
-            aria-selected={activeTab === 'motion'}
-            aria-controls="tabpanel-motion"
-            onClick={() => setActiveTab('motion')}
-            className={`flex-1 min-w-fit py-1 min-[360px]:py-1.5 px-1 min-[360px]:px-2 font-semibold transition-all duration-150 rounded-lg text-center whitespace-nowrap ${
-              activeTab === 'motion'
-                ? 'bg-[#26262a] text-white font-bold shadow-sm border border-white/10'
-                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-            }`}
-          >
-            Motion
-          </button>
-          
-          <button
-            role="tab"
-            aria-selected={activeTab === 'hub'}
-            aria-controls="tabpanel-hub"
-            onClick={() => setActiveTab('hub')}
-            className={`flex-1 min-w-fit py-1 min-[360px]:py-1.5 px-1 min-[360px]:px-2 font-semibold transition-all duration-150 rounded-lg text-center whitespace-nowrap ${
-              activeTab === 'hub'
-                ? 'bg-[#26262a] text-white font-bold shadow-sm border border-white/10'
-                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-            }`}
-          >
-            Hub
-          </button>
+      <nav role="tablist" aria-label="Main Navigation" className="flex items-center justify-between pb-2 mb-2 border-b border-white/[0.06] text-xs select-none min-w-0">
+        <div className="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
+          {(
+            [
+              ['agent', 'Agent'],
+              ['cortex', 'Cortex'],
+              ['motion', 'Motion'],
+              ['hub', 'Hub'],
+            ] as const
+          ).map(([tabId, label]) => (
+            <button
+              key={tabId}
+              role="tab"
+              aria-selected={activeTab === tabId}
+              aria-controls={`tabpanel-${tabId}`}
+              onClick={() => setActiveTab(tabId)}
+              className={`py-1 px-2.5 font-medium transition-colors rounded-md text-center whitespace-nowrap cursor-pointer ${
+                activeTab === tabId
+                  ? 'text-zinc-100 bg-white/[0.06]'
+                  : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.03]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         {/* QUICK ACTION BUTTONS (NEW CHAT & PAST CHATS) */}
-        <div className="flex items-center gap-1 ml-1 pl-1 min-[360px]:ml-1.5 min-[360px]:pl-1.5 border-l border-white/10 shrink-0">
+        <div className="flex items-center gap-1 ml-2 shrink-0">
           <button
             onClick={() => handleClearChat()}
-            className="flex items-center gap-1 p-1.5 min-[400px]:px-2 min-[400px]:py-1 bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10 rounded-lg text-[10px] font-mono font-medium transition-all shadow-sm shrink-0"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] text-[11px] font-medium transition-colors shrink-0 cursor-pointer"
             title="Start New Chat"
           >
-            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4"/>
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4"/>
             </svg>
             <span className="hidden min-[400px]:inline">New</span>
           </button>
 
           <button
             onClick={() => setIsThreadsSidebarOpen(true)}
-            className="p-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors shrink-0"
+            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors shrink-0 cursor-pointer"
             title="Past Chats & Threads"
           >
             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1608,6 +2125,40 @@ export default function App() {
             availableLocalModels={availableLocalModels}
             currentContextTokens={currentContextTokens}
             maxContextTokens={maxContextTokens}
+            reasoningCapabilities={reasoningCapabilities}
+            reasoningMode={reasoningMode}
+            reasoningEffort={reasoningEffort}
+            discoveredSkills={discoveredSkills}
+            selectedSkills={selectedSkills}
+            setSelectedSkills={setSelectedSkills}
+            onChangeReasoningMode={(nextMode: ReasoningMode) => {
+              const clamped = clampReasoningSelection(nextMode, reasoningEffort, reasoningCapabilities);
+              setReasoningMode(clamped.mode);
+              setReasoningEffort(clamped.effort);
+              const effModel = selectedModel || (activeLocalModel ? `local:${activeLocalModel}` : '');
+              if (vscodeApi && effModel) {
+                vscodeApi.postMessage({
+                  command: 'updateModelReasoning',
+                  modelId: effModel,
+                  reasoningMode: clamped.mode,
+                  reasoningEffort: clamped.effort,
+                });
+              }
+            }}
+            onChangeReasoningEffort={(nextEffort: ReasoningEffort) => {
+              const clamped = clampReasoningSelection(reasoningMode, nextEffort, reasoningCapabilities);
+              setReasoningMode(clamped.mode);
+              setReasoningEffort(clamped.effort);
+              const effModel = selectedModel || (activeLocalModel ? `local:${activeLocalModel}` : '');
+              if (vscodeApi && effModel) {
+                vscodeApi.postMessage({
+                  command: 'updateModelReasoning',
+                  modelId: effModel,
+                  reasoningMode: clamped.mode,
+                  reasoningEffort: clamped.effort,
+                });
+              }
+            }}
             handleModelChange={(model: string) => {
 
               setSelectedModel(model);

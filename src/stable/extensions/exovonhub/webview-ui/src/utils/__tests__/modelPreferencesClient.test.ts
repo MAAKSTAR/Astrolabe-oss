@@ -95,4 +95,95 @@ describe('modelPreferencesClient', () => {
     });
     expect(videoLoad.loraPath).toBeUndefined();
   });
+
+  it('serializes text_llm sampling and penalty parameters when provided', () => {
+    const req = buildModelTuningRequest(
+      { modelFamily: 'text_llm' },
+      {
+        ...baseState,
+        temperature: 1.0,
+        topP: 1.0,
+        topK: 0,
+        minP: 0.0,
+        repeatPenalty: 1.0,
+        frequencyPenalty: 0.0,
+        presencePenalty: 0.0,
+      },
+      { includeTarget: false },
+    );
+
+    expect(req).toMatchObject({
+      modality: 'llm',
+      modelFamily: 'text_llm',
+      temperature: 1.0,
+      topP: 1.0,
+      topK: 0,
+      minP: 0.0,
+      repeatPenalty: 1.0,
+      frequencyPenalty: 0.0,
+      presencePenalty: 0.0,
+    });
+  });
+
+  it('serializes Qwen4 PLE offload and speculative decoding fields for load vs save', () => {
+    const qwenState: InspectorTuningState = {
+      ...baseState,
+      lazyMode: 'on',
+      offloadPleToCpu: true,
+      plePath: '/models/engram/qwen4.gguf_file',
+      overrideTensor: '.ffn_.*_exps.=CPU',
+      speculativeType: 'draft-mtp',
+      specDraftNMax: 3,
+      specDraftNMin: 0,
+      lookupCachePath: '/tmp/ngram.bin',
+    };
+
+    const loadPayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, qwenState, {
+      includeTarget: true,
+    });
+    expect(loadPayload).toMatchObject({
+      lazy_mode: 'on',
+      offload_ple_to_cpu: true,
+      ple_path: '/models/engram/qwen4.gguf_file',
+      override_tensor: '.ffn_.*_exps.=CPU',
+      speculative_type: 'draft-mtp',
+      spec_draft_n_max: 3,
+      spec_draft_n_min: 0,
+    });
+    expect(loadPayload).not.toHaveProperty('lookup_cache_path');
+
+    const savePayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, qwenState, {
+      includeTarget: false,
+    });
+    expect(savePayload).toMatchObject({
+      lazyMode: 'on',
+      offloadPleToCpu: true,
+      plePath: '/models/engram/qwen4.gguf_file',
+      overrideTensor: '.ffn_.*_exps.=CPU',
+      speculativeType: 'draft-mtp',
+      specDraftNMax: 3,
+      specDraftNMin: 0,
+      lookupCachePath: '/tmp/ngram.bin',
+    });
+
+    const neutralLoad = buildModelTuningRequest(
+      { modelFamily: 'text_llm' },
+      { ...baseState, lazyMode: 'auto', offloadPleToCpu: false, speculativeType: 'none' },
+      { includeTarget: true },
+    );
+    expect(neutralLoad).toMatchObject({ lazy_mode: 'auto', offload_ple_to_cpu: false });
+    expect(neutralLoad).not.toHaveProperty('speculative_type');
+  });
+
+  it('serializes reasoningMode and reasoningEffort for text_llm', () => {
+    const req = buildModelTuningRequest(
+      { modelFamily: 'text_llm' },
+      { ...baseState, reasoningMode: 'off', reasoningEffort: 'low' },
+      { includeTarget: true },
+    );
+    expect(req).toMatchObject({
+      reasoningMode: 'off',
+      reasoningEffort: 'low',
+    });
+  });
 });

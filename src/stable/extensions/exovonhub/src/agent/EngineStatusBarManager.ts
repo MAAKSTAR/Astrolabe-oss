@@ -107,7 +107,7 @@ export class EngineStatusBarManager {
                 const newActiveGhostModel = data.active_ghost_model || null;
                 if (newActiveModel !== this.activeModel) {
                     try {
-                        const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider');
+                        const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider.js');
                         ExovonSidebarProvider.getInstance()?.updateActiveModel(newActiveModel, data.ctx_size);
                     } catch {}
                 }
@@ -118,7 +118,7 @@ export class EngineStatusBarManager {
             } else {
                 if (this.activeModel !== null) {
                     try {
-                        const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider');
+                        const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider.js');
                         ExovonSidebarProvider.getInstance()?.updateActiveModel(null);
                     } catch {}
                 }
@@ -129,7 +129,7 @@ export class EngineStatusBarManager {
         } catch {
             if (this.activeModel !== null) {
                 try {
-                    const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider');
+                    const { ExovonSidebarProvider } = await import('../ExovonSidebarProvider.js');
                     ExovonSidebarProvider.getInstance()?.updateActiveModel(null);
                 } catch {}
             }

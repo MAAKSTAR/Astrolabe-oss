@@ -5,3 +5,5 @@ export * from './TrustedBadge';
 export * from './ModelCapabilityIcons';
 export * from './modelUtils';
 export * from './MemoryPoolRings';
+export * from './RuntimeManagerCard';
+export * from './runtimeTypes';

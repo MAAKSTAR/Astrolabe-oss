@@ -80,7 +80,7 @@ impl LlamaServerEngine {
         Self::find_binary().is_some()
     }
 
-    /// Spawn the llama-server as a managed child process.
+    /// Spawn the llama-server as a managed child process (using default binary discovery).
     pub async fn load(
         model_path: &str,
         port: u16,
@@ -92,16 +92,82 @@ impl LlamaServerEngine {
         flash_attn: bool,
         use_mmap: bool,
         no_kv_offload: bool,
+        cache_type_k: Option<String>,
+        cache_type_v: Option<String>,
         loading_tracker: Option<LoadingTracker>,
     ) -> Result<Self, String> {
-        let path = Path::new(model_path);
+        Self::load_with_binary(
+            None,
+            model_path,
+            port,
+            ctx_size,
+            n_gpu_layers,
+            n_threads,
+            n_batch,
+            n_ubatch,
+            flash_attn,
+            use_mmap,
+            no_kv_offload,
+            cache_type_k,
+            cache_type_v,
+            loading_tracker,
+        )
+        .await
+    }
+
+    /// Spawn a specific llama-server binary (or auto-discovered fallback) with isolated library path.
+    pub async fn load_with_binary(
+        binary_override: Option<PathBuf>,
+        model_path: &str,
+        port: u16,
+        ctx_size: u32,
+        n_gpu_layers: i32,
+        n_threads: u32,
+        n_batch: u32,
+        n_ubatch: u32,
+        flash_attn: bool,
+        use_mmap: bool,
+        no_kv_offload: bool,
+        cache_type_k: Option<String>,
+        cache_type_v: Option<String>,
+        loading_tracker: Option<LoadingTracker>,
+    ) -> Result<Self, String> {
+        let opts = crate::llama_args::LlamaLoadOptions {
+            model_path: model_path.to_string(),
+            port,
+            ctx_size,
+            n_gpu_layers,
+            n_threads,
+            n_batch,
+            n_ubatch,
+            flash_attn,
+            use_mmap,
+            no_kv_offload,
+            cache_type_k,
+            cache_type_v,
+            ..Default::default()
+        };
+        Self::load_with_options(binary_override, opts, loading_tracker).await
+    }
+
+    /// Spawn a specific llama-server binary using full `LlamaLoadOptions` (PLE, lazy-mode, speculative, etc.).
+    pub async fn load_with_options(
+        binary_override: Option<PathBuf>,
+        opts: crate::llama_args::LlamaLoadOptions,
+        loading_tracker: Option<LoadingTracker>,
+    ) -> Result<Self, String> {
+        let path = Path::new(&opts.model_path);
         if !path.exists() {
-            return Err(format!("Model file not found: {}", model_path));
+            return Err(format!("Model file not found: {}", opts.model_path));
         }
 
-        let binary_path = Self::find_binary().ok_or_else(|| {
-            "llama-server binary not found in candidate paths".to_string()
-        })?;
+        let binary_path = match binary_override {
+            Some(p) if p.is_file() => p,
+            Some(p) => return Err(format!("Selected llama-server binary not found: {}", p.display())),
+            None => Self::find_binary().ok_or_else(|| {
+                "llama-server binary not found in candidate paths".to_string()
+            })?,
+        };
 
         let model_name = path
             .file_stem()
@@ -109,58 +175,26 @@ impl LlamaServerEngine {
             .unwrap_or_else(|| "unknown".to_string());
 
         let bin_dir = binary_path.parent().unwrap_or_else(|| Path::new("."));
-        let ld_path = format!("{}:{}", bin_dir.display(), std::env::var("LD_LIBRARY_PATH").unwrap_or_default());
+        let lib_var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let lib_path = match std::env::var(lib_var) {
+            Ok(prev) if !prev.is_empty() => format!("{}:{}", bin_dir.display(), prev),
+            _ => bin_dir.display().to_string(),
+        };
+
+        let port = opts.port;
+        let ctx_size = opts.ctx_size;
+        let cli_args = crate::llama_args::build_llama_server_args(&opts);
 
         tracing::info!("🚀 Spawning llama-server for model: {} on port {}", model_name, port);
         tracing::info!("   Binary: {}", binary_path.display());
-        tracing::info!("   Context size: {}, GPU layers: {}, Threads: {}, Batch: {}, UBatch: {}, FlashAttn: {}, MMap: {}, KV in CPU RAM: {}", 
-            ctx_size, n_gpu_layers, n_threads, n_batch, n_ubatch, flash_attn, use_mmap, no_kv_offload);
+        tracing::info!("   Exact Args: {:?}", cli_args);
 
         let mut cmd = Command::new(&binary_path);
-        cmd.arg("-m").arg(model_path)
-            .arg("--port").arg(port.to_string())
-            .arg("--host").arg("127.0.0.1")
-            .arg("-c").arg(ctx_size.to_string())
-            .arg("-np").arg("1") // Single slot to reserve all context for editor chat
-            .env("LD_LIBRARY_PATH", &ld_path);
-
-        if n_gpu_layers > 0 {
-            cmd.arg("-ngl").arg(n_gpu_layers.to_string());
-        } else if n_gpu_layers == 0 {
-            cmd.arg("-ngl").arg("0");
-            cmd.arg("--device").arg("none");
-        } else {
-            // Negative means offload all layers in llama.cpp
-            cmd.arg("-ngl").arg("999");
-        }
-
-        if n_threads > 0 {
-            cmd.arg("-t").arg(n_threads.to_string());
-        }
-
-        if n_batch > 0 {
-            cmd.arg("-b").arg(n_batch.to_string());
-        }
-
-        if n_ubatch > 0 {
-            cmd.arg("-ub").arg(n_ubatch.to_string());
-        }
-
-        if flash_attn {
-            cmd.arg("-fa").arg("on");
-        } else {
-            cmd.arg("-fa").arg("off");
-        }
-
-        if !use_mmap {
-            cmd.arg("--load-mode").arg("none");
-        }
-
-        if no_kv_offload {
-            cmd.arg("--no-kv-offload");
-        }
-
-        tracing::info!("   Exact Args: {:?}", cmd.as_std().get_args().collect::<Vec<_>>());
+        cmd.args(&cli_args).env(lib_var, &lib_path);
 
         let log_path = std::env::temp_dir().join("llama_server.log");
         let log_file = std::fs::OpenOptions::new()
@@ -190,7 +224,7 @@ impl LlamaServerEngine {
             .map_err(|e| format!("Failed to spawn llama-server: {}", e))?;
 
         let mut engine = Self {
-            model_path: model_path.to_string(),
+            model_path: opts.model_path,
             model_name: model_name.clone(),
             port,
             ctx_size,

@@ -4,6 +4,7 @@ import { ModelReadmeViewer } from './ModelReadmeViewer';
 import {
   type HfModelDetails,
   type LiveQuantOption,
+  formatQuantOptionLabel,
   formatRelativeTime,
   getModelSpecGrid
 } from './discoverHelpers';
@@ -157,9 +158,6 @@ export function DiscoverModelDetailsPane({
                 : 'Repository Files'}
             </h4>
           </div>
-          {availableQuants.length > 0 && (
-            <span className="text-[10px] font-mono text-zinc-400">16-Stream Parallel Acceleration</span>
-          )}
         </div>
 
         {availableQuants.length > 0 ? (
@@ -172,7 +170,7 @@ export function DiscoverModelDetailsPane({
               >
                 {availableQuants.map((q, idx) => (
                   <option key={idx} value={idx}>
-                    [{q.quant}] {q.filename} - {q.sizeDisplay}
+                    {formatQuantOptionLabel(q)}
                   </option>
                 ))}
               </select>
@@ -209,11 +207,23 @@ export function DiscoverModelDetailsPane({
             )}
 
             <div className="flex items-center justify-between gap-3 pt-1">
-              <span className="text-xs font-mono text-zinc-400 truncate">
-                {selectedQuant
-                  ? `${selectedQuant.quant} • ${selectedQuant.sizeDisplay}`
-                  : ''}
-              </span>
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <span className="text-xs font-mono text-zinc-400 truncate">
+                  {selectedQuant
+                    ? `${selectedQuant.quant} • ${selectedQuant.sizeDisplay}`
+                    : ''}
+                </span>
+                {selectedQuant?.partCount && selectedQuant.partCount > 1 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-zinc-900 text-zinc-300 border border-white/10">
+                    Split Archive · {selectedQuant.partCount} Shards
+                  </span>
+                )}
+                {selectedQuant?.isPle && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-zinc-900 text-zinc-300 border border-white/10">
+                    Engram Table (PLE)
+                  </span>
+                )}
+              </div>
 
               {isDownloaded ? (
                 <div className="flex items-center gap-2 shrink-0">

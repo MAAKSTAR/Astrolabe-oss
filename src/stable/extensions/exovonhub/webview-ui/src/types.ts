@@ -15,7 +15,7 @@ export interface ToolCall {
 
 export interface TimelineEvent {
   id: string;
-  type: 'think' | 'tool' | 'log';
+  type: 'think' | 'tool' | 'log' | 'text';
   status: 'running' | 'success' | 'failed' | 'pending' | 'stopped';
   title?: string;
   content?: string;
@@ -27,6 +27,8 @@ export interface TimelineEvent {
   targetDisplay?: string;
   lineInfo?: string;
   filePath?: string;
+  isPreparing?: boolean;
+  bytesStreamed?: number;
 }
 
 export interface InferenceMetrics {
@@ -80,6 +82,7 @@ export interface Message {
   promptProcessed?: number;
   metrics?: InferenceMetrics;
   contextFiles?: string[];
+  skills?: string[];
   contextMarkerType?: 'compacted' | 'cleared';
   beforeTokens?: number;
   afterTokens?: number;

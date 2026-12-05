@@ -244,32 +244,36 @@ export class DiffusionChatService {
     const cleanLower = classified.cleanModel.toLowerCase();
     const isFlux = cleanLower.includes('flux');
     const isQwen = cleanLower.includes('qwen');
-    const isTurbo = isFlux || isQwen || cleanLower.includes('turbo') || cleanLower.includes('schnell');
+    const isQwenTurbo = isQwen && cleanLower.includes('turbo');
+    const isTurbo = isFlux || isQwenTurbo || cleanLower.includes('turbo') || cleanLower.includes('schnell');
     const endpoint = isVideo ? '/v1/videos/generations' : (options.initImage ? '/v1/images/edits' : '/v1/images/generations');
 
     const body: any = {
       prompt: prepared.prompt,
       model: classified.cleanModel || undefined,
       size: options.size || options.resolution || storedDiffusion?.resolution || undefined,
-      steps: options.steps ?? storedDiffusion?.steps ?? (isTurbo ? 4 : 20),
-      cfg_scale: options.cfg_scale ?? storedDiffusion?.cfg_scale ?? (isFlux || isQwen ? 1.0 : (isTurbo ? 1.8 : 7.0)),
+      steps: options.steps ?? storedDiffusion?.steps ?? (isQwenTurbo ? 8 : (isQwen ? 20 : (isTurbo ? 4 : 20))),
+      cfg_scale: options.cfg_scale ?? storedDiffusion?.cfg_scale ?? (isFlux || isQwenTurbo ? 1.0 : (isQwen ? 2.5 : (isTurbo ? 1.8 : 7.0))),
     };
     if ((options.sampler ?? storedDiffusion?.sampler) !== undefined) {body.sampler = options.sampler ?? storedDiffusion?.sampler;}
     if ((options.vae_tiling ?? storedDiffusion?.vae_tiling) !== undefined) {body.vae_tiling = options.vae_tiling ?? storedDiffusion?.vae_tiling;}
     const flashAttn = options.diffusion_flash_attn ?? options.diffusionFlashAttn ?? storedDiffusion?.diffusion_flash_attn;
     if (flashAttn !== undefined) {body.diffusion_flash_attn = flashAttn;}
     if (options.timeout_secs !== undefined) {body.timeout_secs = options.timeout_secs;}
+
+    // Forward flow_shift and offload_to_cpu for both image and video generation
+    const fsVal = options.flow_shift ?? options.flowShift ?? storedDiffusion?.flow_shift;
+    if (fsVal !== undefined) {body.flow_shift = fsVal;}
+    const otc = options.offload_to_cpu ?? options.offloadToCpu ?? storedDiffusion?.offload_to_cpu;
+    if (otc !== undefined) {body.offload_to_cpu = otc;}
+
     if (isVideo) {
       const vf = options.video_frames ?? options.videoFrames ?? storedDiffusion?.video_frames;
       const fps = options.fps ?? storedDiffusion?.fps;
-      const fsVal = options.flow_shift ?? options.flowShift ?? storedDiffusion?.flow_shift;
       const tt = options.temporal_tiling ?? options.temporalTiling ?? storedDiffusion?.temporal_tiling;
-      const otc = options.offload_to_cpu ?? options.offloadToCpu ?? storedDiffusion?.offload_to_cpu;
       if (vf !== undefined) {body.video_frames = vf;}
       if (fps !== undefined) {body.fps = fps;}
-      if (fsVal !== undefined) {body.flow_shift = fsVal;}
       if (tt !== undefined) {body.temporal_tiling = tt;}
-      if (otc !== undefined) {body.offload_to_cpu = otc;}
     }
     if (options.initImage) {
       body.image = options.initImage;

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { LlamaEngineUpdaterCard } from './LlamaEngineUpdaterCard';
+import { RuntimeManagerCard } from './RuntimeManagerCard';
 
 export interface SystemEngineViewProps {
   daemonRunning: boolean;
@@ -364,7 +365,10 @@ export function SystemEngineView({
         )}
       </div>
 
-      {/* Card 5: llama.cpp Inference Runtime Updater */}
+      {/* Card 5: Universal Multi-Runtime Catalog & Installer */}
+      <RuntimeManagerCard vscodeApi={vscodeApi} daemonRunning={daemonRunning} />
+
+      {/* Card 6: llama.cpp Inference Runtime Updater */}
       <LlamaEngineUpdaterCard vscodeApi={vscodeApi} daemonRunning={daemonRunning} />
     </div>
   );

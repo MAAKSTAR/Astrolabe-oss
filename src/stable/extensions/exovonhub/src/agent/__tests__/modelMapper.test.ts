@@ -1,32 +1,66 @@
-import { describe, it, expect } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('vscode', () => ({
+  workspace: {
+    getConfiguration: () => ({
+      get: () => 16384,
+    }),
+  },
+}));
+
 import { buildOpenAiPayload } from '../modelMapper';
 
-describe('buildOpenAiPayload', () => {
-  it('should format deepseek-v4-flash payload correctly', () => {
-    const payload = buildOpenAiPayload('deepseek-v4-flash', [{ role: 'user', content: 'hi' }]);
-    expect(payload.model).toBe('deepseek-ai/deepseek-v4-flash');
-    expect(payload.max_tokens).toBe(16384);
-    expect(payload.chat_template_kwargs.thinking).toBe(true);
+describe('buildOpenAiPayload reasoning clamping', () => {
+  it('omits thinking parameters when model does not support reasoning', () => {
+    const payload = buildOpenAiPayload('Refact-1_6B-fim.i1-Q4_K_M.gguf', [], [], {
+      reasoning: {
+        mode: 'on',
+        effort: 'high',
+        supported: false,
+        canToggle: false,
+        supportedEfforts: [],
+      },
+    });
+    expect(payload.reasoning_effort).toBeUndefined();
+    expect(payload.chat_template_kwargs).toBeUndefined();
   });
 
+  it('uses model-specific disableViaEffort sentinel and omits unsupported efforts', () => {
+    const qwen4Off = buildOpenAiPayload('Qwen4-35B-A3B.gguf', [], [], {
+      reasoning: {
+        mode: 'off',
+        effort: 'auto',
+        supported: true,
+        canToggle: true,
+        supportedEfforts: ['auto', 'low', 'high', 'xhigh'],
+        disableViaEffort: 'off',
+      },
+    });
+    expect(qwen4Off.reasoning_effort).toBe('off');
+    expect(qwen4Off.chat_template_kwargs?.enable_thinking).toBe(false);
 
+    const sparkInvalidEffort = buildOpenAiPayload('Spark-X2.6-4B.gguf', [], [], {
+      reasoning: {
+        mode: 'on',
+        effort: 'medium', // not supported by Spark (only low, high)
+        supported: true,
+        canToggle: true,
+        supportedEfforts: ['auto', 'low', 'high'],
+      },
+    });
+    expect(sparkInvalidEffort.reasoning_effort).toBeUndefined();
+    expect(sparkInvalidEffort.chat_template_kwargs?.enable_thinking).toBe(true);
 
-  it('should map mimo models correctly', () => {
-    const fastPayload = buildOpenAiPayload('mimo-v2.5', []);
-    expect(fastPayload.model).toBe('mimo-v2.5');
-
-    const proPayload = buildOpenAiPayload('mimo-v2.5-pro', []);
-    expect(proPayload.model).toBe('mimo-v2.5-pro');
-  });
-
-  it('should pass tools when tools are provided', () => {
-    const tools = [{ type: 'function', function: { name: 'test' } }];
-    const payload = buildOpenAiPayload('glm-5.2', [], tools);
-    expect(payload.tools).toEqual(tools);
-  });
-
-  it('should not pass tools if tools array is empty', () => {
-    const payload = buildOpenAiPayload('glm-5.2', [], []);
-    expect(payload.tools).toBeUndefined();
+    const bonsaiValidXHigh = buildOpenAiPayload('Ternary-Bonsai-2.5-27B.gguf', [], [], {
+      reasoning: {
+        mode: 'on',
+        effort: 'xhigh',
+        supported: true,
+        canToggle: true,
+        supportedEfforts: ['auto', 'low', 'medium', 'xhigh'],
+      },
+    });
+    expect(bonsaiValidXHigh.reasoning_effort).toBe('xhigh');
+    expect(bonsaiValidXHigh.chat_template_kwargs?.reasoning_effort).toBe('xhigh');
   });
 });

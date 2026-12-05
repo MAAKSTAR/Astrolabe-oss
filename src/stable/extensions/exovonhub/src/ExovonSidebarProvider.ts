@@ -20,8 +20,16 @@ import {
   buildDaemonLoadPayload,
   getModelPreference,
   loadAllModelPreferences,
+  saveModelPreference,
   stripModelPrefix
 } from './agent/ModelPreferencesStore';
+import { RuntimeManagerService } from './agent/RuntimeManagerService';
+import { searchAtMentionCandidates } from './agent/workspaceFileSearch';
+import {
+  buildActivatedSkillsContext,
+  discoverSkillsSnapshot,
+  scaffoldSkillFile,
+} from './agent/skillsRegistry';
 
 import { IBrainCoordinator } from './types/shared';
 
@@ -500,7 +508,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
           const { checkpointId } = data;
           const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (workspaceRoot && checkpointId) {
-            const { StateGraphCheckpointer } = await import('./agent/checkpoint/StateGraphCheckpointer');
+            const { StateGraphCheckpointer } = await import('./agent/checkpoint/StateGraphCheckpointer.js');
             const storageDir = this._context?.globalStorageUri?.fsPath;
             const checkpointer = this._activeOrchestrator?.getCheckpointer() || new StateGraphCheckpointer(workspaceRoot, storageDir);
             const res = await checkpointer.rollback(undefined, checkpointId);
@@ -523,7 +531,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
           const { checkpointId, branchName } = data;
           const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
           if (workspaceRoot && checkpointId) {
-            const { StateGraphCheckpointer } = await import('./agent/checkpoint/StateGraphCheckpointer');
+            const { StateGraphCheckpointer } = await import('./agent/checkpoint/StateGraphCheckpointer.js');
             const storageDir = this._context?.globalStorageUri?.fsPath;
             const checkpointer = this._activeOrchestrator?.getCheckpointer() || new StateGraphCheckpointer(workspaceRoot, storageDir);
             const newThreadId = `branch_${Date.now()}`;
@@ -544,15 +552,32 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
         case 'pruneKvCache': {
           const config = vscode.workspace.getConfiguration('exovonhub');
           const localModelName = this._cachedLocalModelName || config.get<string>('localLlmModelName') || '';
-          const activeModel = data.model || (localModelName ? `local:${localModelName}` : (config.get<string>('preferredModel') || ''));
+          let activeModel = data.model || (localModelName ? `local:${localModelName}` : (config.get<string>('preferredModel') || ''));
+          if (!activeModel) {
+            try {
+              const healthRes = await fetch('http://127.0.0.1:47990/v1/health', {
+                signal: AbortSignal.timeout(600),
+              });
+              if (healthRes.ok) {
+                const health = await healthRes.json() as any;
+                if (typeof health?.active_model === 'string' && health.active_model.trim()) {
+                  activeModel = `local:${health.active_model.trim()}`;
+                }
+              }
+            } catch {}
+          }
+
           let sourceMessages = Array.isArray(data.messages) ? data.messages : [];
           if (sourceMessages.length === 0 && data.threadId && this._brainCoordinator) {
             sourceMessages = this._brainCoordinator.loadChatThread(data.threadId);
           }
 
+          const compactionId = data.compactionId || `ctx-compact-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
           webviewView.webview.postMessage({
             type: 'contextCompactingStart',
-            threadId: data.threadId
+            threadId: data.threadId,
+            compactionId,
           });
 
           const result = await compactConversationWithLlm({
@@ -561,13 +586,24 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             context: this._context,
             maxContextTokens: typeof data.maxContextTokens === 'number' ? data.maxContextTokens : undefined,
             reportedContextTokens: typeof data.currentContextTokens === 'number' ? data.currentContextTokens : undefined,
+            onProgress: (ev) => {
+              webviewView.webview.postMessage({
+                type: 'contextCompactionProgress',
+                threadId: data.threadId,
+                compactionId,
+                kind: ev.type,
+                text: ev.text,
+              });
+            },
           });
 
           if (result.success) {
             webviewView.webview.postMessage({
               type: 'contextPruned',
               threadId: data.threadId,
+              compactionId,
               compactedSummary: result.compactedSummary,
+              reasoningSummary: result.reasoningSummary || '',
               beforeTokens: result.beforeTokens,
               afterTokens: result.afterTokens,
               estimatedTokens: result.afterTokens,
@@ -581,7 +617,9 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             webviewView.webview.postMessage({
               type: 'contextCompactionFailed',
               threadId: data.threadId,
-              error: result.error || 'Failed to compact context.'
+              compactionId,
+              error: result.error || 'Failed to compact context.',
+              reasoningSummary: result.reasoningSummary || '',
             });
             vscode.window.showWarningMessage(`Context compaction skipped: ${result.error || 'Unable to reach active LLM.'}`);
           }
@@ -590,9 +628,12 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
 
         case 'getSettingsState': {
           const config = vscode.workspace.getConfiguration('exovonhub');
+          const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
           let activeCtxSize = 8192;
           let liveActiveModel: string | null = null;
           let liveDiffusionModel: string | null = null;
+          let liveReasoningCaps: any = null;
           let availableLocalModels: any[] = [];
           let activeDiffInfo: any = null;
           try {
@@ -601,6 +642,9 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             if (healthRes.ok) {
               const data = await healthRes.json() as any;
               if (data.ctx_size) activeCtxSize = data.ctx_size;
+              if (data.active_reasoning_capabilities) {
+                liveReasoningCaps = data.active_reasoning_capabilities;
+              }
               if (data?.active_diffusion?.model_path) {
                 liveDiffusionModel = data.active_diffusion.model_path;
                 activeDiffInfo = data.active_diffusion;
@@ -666,7 +710,14 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             availableLocalModels,
             localModelsDirectory: config.get<string>('localModelsDirectory') || '~/.exovon/models',
             ctx_size: activeCtxSize,
-            modelPreferences: loadAllModelPreferences()
+            activeReasoningCapabilities: liveReasoningCaps,
+            modelPreferences: loadAllModelPreferences(),
+            discoveredSkills: skillsSnapshot.skills,
+            agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+              scope,
+              filePath,
+              relativePath,
+            })),
           });
           break;
         }
@@ -677,7 +728,18 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             const targetPort = 47990; // Unified Rust daemon handles both LLM and Diffusion models on Port 47990
             const cleanModelId = stripModelPrefix(data.modelId);
             const savedPref = getModelPreference(cleanModelId);
-            const payload = buildDaemonLoadPayload(cleanModelId, data, savedPref);
+            const baseName = path.basename(cleanModelId);
+            const matchedModel = this._cachedLocalModels.find((m: any) =>
+              m.id === cleanModelId || m.path === cleanModelId || m.id === data.modelId || path.basename(String(m.id || '')) === baseName
+            );
+            const enrichedData = {
+              ...data,
+              totalLayers: data.totalLayers ?? matchedModel?.total_layers,
+              runtimeId: data.runtimeId ?? data.runtime_id ?? savedPref?.runtimeId ?? matchedModel?.runtime_id,
+              tensorParallelSize: data.tensorParallelSize ?? data.tensor_parallel_size,
+              gpuMemoryUtilization: data.gpuMemoryUtilization ?? data.gpu_memory_utilization,
+            };
+            const payload = buildDaemonLoadPayload(cleanModelId, enrichedData, savedPref);
             if (payload.temperature !== undefined) {
               try {
                 await vscode.workspace.getConfiguration('exovonhub').update('modelTemperature', payload.temperature, vscode.ConfigurationTarget.Global);
@@ -747,6 +809,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
                 this._cachedDiffusionModality = '';
                 this._cachedLocalModelName = baseName;
                 this.updateActiveModel(baseName, effectiveCtxSize);
+                void RuntimeManagerService.getInstance()?.fetchRuntimes({ silent: true });
                 vscode.window.showInformationMessage(`Loaded ${baseName} into memory.`);
                 this._view?.webview.postMessage({
                   type: 'settingsState',
@@ -754,7 +817,8 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
                   localLlmModelName: baseName,
                   activeDiffusionModel: '',
                   activeDiffusionModality: '',
-                  ctx_size: effectiveCtxSize
+                  ctx_size: effectiveCtxSize,
+                  activeReasoningCapabilities: matched?.reasoning_capabilities || null,
                 });
               }
             } else {
@@ -999,9 +1063,16 @@ ${warningLines.join('\n')}
 `;
           }
 
-          // 3. Read user-selected/dropped context files
+          // 3. Read user-selected/dropped context files & explicitly tagged /skills
           const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
           const contextFilesContent = await resolveContextFilesContent(workspaceRoot, contextFiles);
+          const taggedSkillNames: string[] = Array.isArray(data.skills) ? data.skills.map(String) : [];
+          const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
+          const activatedSkillsContent = buildActivatedSkillsContext(
+            skillsSnapshot.skills,
+            taggedSkillNames,
+            String(prompt || ''),
+          );
 
           // 4. Diagnostic Injection (Problem reporting)
           let finalPrompt = prompt;
@@ -1023,11 +1094,17 @@ ${warningLines.join('\n')}
              finalPrompt = finalPrompt.replace('@problems', problemsContext);
           }
 
+          const workspaceLocationHeader = workspaceRoot
+            ? `Workspace Name: ${path.basename(workspaceRoot)}\nWorkspace Root (Absolute Path & Terminal CWD): ${workspaceRoot}`
+            : 'Workspace Root: None (No folder open)';
+
           const richPrompt = `
 [IDE WORKSPACE ACTIVE CONTEXT]
+${workspaceLocationHeader}
 ${activeFileContext}
 ${diagnosticContext}
 ${contextFilesContent}
+${activatedSkillsContent}
 [/IDE WORKSPACE ACTIVE CONTEXT]
 
 Developer Action Request: "${finalPrompt}"
@@ -1100,6 +1177,8 @@ Developer Action Request: "${finalPrompt}"
                 webviewView.webview.postMessage({ type: 'agentCancelled', messageId, text: update.text });
               } else if (update.type === 'reasoning') {
                 webviewView.webview.postMessage({ type: 'agentReasoning', text: update.text, messageId });
+              } else if (update.type === 'answerChunk') {
+                webviewView.webview.postMessage({ type: 'agentAnswerChunk', text: update.text, messageId });
               } else if (update.type === 'promptProgress') {
                 webviewView.webview.postMessage({ 
                   type: 'agentPromptProgress', 
@@ -1138,6 +1217,15 @@ Developer Action Request: "${finalPrompt}"
                 }
               } else if (update.type === 'log') {
                 webviewView.webview.postMessage({ type: 'agentLog', text: update.text, logType: update.logType, messageId });
+              } else if (update.type === 'toolPreparing') {
+                webviewView.webview.postMessage({
+                  type: 'agentToolPreparing',
+                  streamToolKey: update.streamToolKey,
+                  toolName: update.toolName,
+                  partialTarget: update.partialTarget,
+                  bytesStreamed: update.bytesStreamed,
+                  messageId,
+                });
               } else if (update.type === 'toolStart') {
                 webviewView.webview.postMessage({ type: 'agentToolStart', toolId: update.toolId, toolName: update.toolName, toolArgs: update.toolArgs, messageId });
               } else if (update.type === 'agentToolComplete') {
@@ -1233,7 +1321,12 @@ Developer Action Request: "${finalPrompt}"
           }
 
           // Run orchestrator with injected diagnostics & file lines matrix context
-          orchestrator.execute(richPrompt, selectedModel, previousMessages, messageId, data.images);
+          orchestrator.execute(richPrompt, selectedModel, previousMessages, messageId, data.images, {
+            reasoningMode: data.reasoningMode,
+            reasoningEffort: data.reasoningEffort,
+            planLevel: data.planLevel,
+            taggedSkills: taggedSkillNames,
+          });
           break;
         }
 
@@ -1597,7 +1690,7 @@ Developer Action Request: "${finalPrompt}"
             const fileUri = vscode.Uri.file(fullPath);
             const lowerPath = fullPath.toLowerCase();
 
-            if (lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown')) {
+            if (!data.edit && (lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown'))) {
               try {
                 const mdExt = vscode.extensions.getExtension('vscode.markdown-language-features');
                 if (mdExt && !mdExt.isActive) {
@@ -1817,6 +1910,119 @@ Developer Action Request: "${finalPrompt}"
           if (this._brainCoordinator && data.threadId && data.messageId) {
             this._brainCoordinator.deleteChatMessage(data.threadId, data.messageId);
           }
+          break;
+        }
+
+        case 'updateModelReasoning': {
+          const targetModelId = data.modelId || data.model;
+          if (targetModelId) {
+            const existing = getModelPreference(targetModelId) || {};
+            const updated = saveModelPreference(targetModelId, {
+              ...existing,
+              ...(data.reasoningMode !== undefined ? { reasoningMode: data.reasoningMode } : {}),
+              ...(data.reasoningEffort !== undefined ? { reasoningEffort: data.reasoningEffort } : {}),
+            });
+            webviewView.webview.postMessage({
+              type: 'modelPreferencesUpdated',
+              modelPreferences: updated,
+              savedModelId: targetModelId,
+            });
+          }
+          break;
+        }
+
+        case 'searchAtMentionFiles': {
+          const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const items = await searchAtMentionCandidates(
+            String(data.query || ''),
+            workspaceRoot,
+            async () => {
+              const uris = await vscode.workspace.findFiles(
+                '**/*',
+                '**/{node_modules,.git,dist,out,target,build,.next,.venv}/**',
+                1000,
+              );
+              return uris.map((u) => vscode.workspace.asRelativePath(u, false));
+            },
+          );
+          webviewView.webview.postMessage({
+            type: 'atMentionFilesResult',
+            requestId: data.requestId,
+            query: String(data.query || ''),
+            items,
+          });
+          break;
+        }
+
+        case 'browseContextFiles': {
+          const uris = await vscode.window.showOpenDialog({
+            canSelectMany: true,
+            canSelectFiles: true,
+            canSelectFolders: false,
+            openLabel: 'Tag File Context',
+          });
+          if (uris && uris.length > 0) {
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const files = uris.map((u) => {
+              const fsPath = u.fsPath;
+              const isInsideWorkspace =
+                workspaceRoot &&
+                (fsPath === workspaceRoot || fsPath.startsWith(workspaceRoot + path.sep));
+              const displayName = isInsideWorkspace
+                ? vscode.workspace.asRelativePath(u, false)
+                : fsPath;
+              return {
+                name: displayName,
+                path: fsPath,
+                type: 'file',
+              };
+            });
+            webviewView.webview.postMessage({
+              type: 'contextFilesPicked',
+              files,
+            });
+          }
+          break;
+        }
+
+        case 'refreshSkills': {
+          const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
+          webviewView.webview.postMessage({
+            type: 'skillsUpdated',
+            discoveredSkills: skillsSnapshot.skills,
+            agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+              scope,
+              filePath,
+              relativePath,
+            })),
+          });
+          break;
+        }
+
+        case 'createSkillTemplate': {
+          const rawName = await vscode.window.showInputBox({
+            prompt: 'Enter a kebab-case skill name (e.g. react-performance, api-security)',
+            placeHolder: 'my-skill',
+            validateInput: (value) => (value && value.trim().length > 0 ? null : 'Skill name is required'),
+          });
+          if (!rawName) break;
+          const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const created = scaffoldSkillFile(workspaceRoot || undefined, rawName);
+          const doc = await vscode.workspace.openTextDocument(created.skillFilePath);
+          await vscode.window.showTextDocument(doc, { preview: false });
+
+          const refreshed = discoverSkillsSnapshot(workspaceRoot);
+          webviewView.webview.postMessage({
+            type: 'skillsUpdated',
+            discoveredSkills: refreshed.skills,
+            agentsMdDocs: refreshed.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+              scope,
+              filePath,
+              relativePath,
+            })),
+            createdSkillId: created.id,
+          });
           break;
         }
       }

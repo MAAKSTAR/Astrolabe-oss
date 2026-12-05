@@ -34,7 +34,7 @@ export function FetchPageIcon({ status = 'running', className = 'w-4 h-4' }: Too
         fill="currentColor"
         strokeWidth="1.5"
         strokeLinejoin="round"
-        className={isRunning ? 'text-sky-200 animate-pulse' : 'text-sky-300'}
+        className={isRunning ? 'text-white animate-pulse' : 'text-zinc-200'}
       />
     </svg>
   );
@@ -139,7 +139,7 @@ export function SubAgentIcon({ status = 'running', className = 'w-4 h-4' }: Tool
 export function CloudDeployIcon({ status = 'running', className = 'w-4 h-4' }: ToolIconProps) {
   const isRunning = activeState(status);
   return (
-    <svg className={`${className} text-sky-300`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+    <svg className={`${className} text-zinc-200`} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
       <path d="M6.5 18.5h11a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.7 9.2 3.8 3.8 0 0 0 6.5 18.5z" strokeLinecap="round" strokeLinejoin="round" />
       <path
         d="M12 15.5V10.5m0 0l-2.2 2.2M12 10.5l2.2 2.2"

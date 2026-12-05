@@ -4,12 +4,14 @@ import * as path from 'path';
 import * as os from 'os';
 import * as cp from 'child_process';
 import { LlamaUpdateService } from './agent/LlamaUpdateService';
+import { RuntimeManagerService } from './agent/RuntimeManagerService';
 import {
   buildDaemonLoadPayload,
   getModelPreference,
   loadAllModelPreferences,
   saveModelPreference
 } from './agent/ModelPreferencesStore';
+import { discoverSkillsSnapshot, scaffoldSkillFile } from './agent/skillsRegistry';
 
 export class SettingsProvider {
   public static readonly viewType = 'exovonhubSettings';
@@ -89,6 +91,20 @@ export class SettingsProvider {
       })
     );
 
+    const runtimeManagerService = RuntimeManagerService.initialize(this._context);
+    this._disposables.push(
+      runtimeManagerService.onStateChange((state) => {
+        try {
+          this._panel.webview.postMessage({
+            type: 'runtimesState',
+            ...state,
+          });
+        } catch {
+          // Ignore disposed panel post errors
+        }
+      })
+    );
+
     this._panel.webview.onDidReceiveMessage(
       async (data) => {
         switch (data.command) {
@@ -102,6 +118,8 @@ export class SettingsProvider {
           case 'getSettingsState': {
             const config = vscode.workspace.getConfiguration('exovonhub');
             const { DEFAULT_LOCAL_SYSTEM_PROMPT } = require('./agent/prompts');
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
             this._panel.webview.postMessage({ 
               type: 'settingsState', 
               model: config.get<string>('preferredModel') || 'Qwen/Qwen3-235B-A22B-Instruct-2507',
@@ -117,7 +135,13 @@ export class SettingsProvider {
               firesearchApiKey: config.get<string>('firesearchApiKey') || '',
               tinyfishApiKey: config.get<string>('tinyfishApiKey') || '',
               browserEngine: config.get<string>('browserEngine') || 'headless',
-              modelPreferences: loadAllModelPreferences()
+              modelPreferences: loadAllModelPreferences(),
+              discoveredSkills: skillsSnapshot.skills,
+              agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+                scope,
+                filePath,
+                relativePath,
+              })),
             });
             break;
           }
@@ -471,7 +495,7 @@ export class SettingsProvider {
                       } catch {}
                     }
                     try {
-                      const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider');
+                      const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider.js');
                       if (isDiffusion) {
                         ExovonSidebarProvider.getInstance()?.updateDiffusionModel(baseModelName, effectiveResolution, resolvedModality);
                         this._panel.webview.postMessage({
@@ -483,6 +507,7 @@ export class SettingsProvider {
                         });
                       } else {
                         ExovonSidebarProvider.getInstance()?.updateActiveModel(baseModelName, effectiveCtxSize);
+                        void RuntimeManagerService.getInstance()?.fetchRuntimes({ silent: true });
                       }
                     } catch {}
                     vscode.window.showInformationMessage(`${path.basename(data.modelId)} successfully loaded into memory.`);
@@ -540,7 +565,7 @@ export class SettingsProvider {
                 vscode.window.showInformationMessage(`Model unloaded from memory.`);
                 this._panel.webview.postMessage({ type: 'modelUnloaded', target: data.target });
                 try {
-                  const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider');
+                  const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider.js');
                   if (data.target === 'diffusion') {
                     ExovonSidebarProvider.getInstance()?.updateDiffusionModel(null);
                   } else {
@@ -617,7 +642,7 @@ export class SettingsProvider {
                 savedModelId: data.modelId
               });
               try {
-                const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider');
+                const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider.js');
                 ExovonSidebarProvider.getInstance()?.notifyModelPreferencesUpdated(updated);
               } catch {}
               vscode.window.showInformationMessage(`Saved tuning preferences for ${path.basename(String(data.modelId))}.`);
@@ -901,6 +926,51 @@ export class SettingsProvider {
             }
             break;
           }
+          case 'refreshSkills': {
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const skillsSnapshot = discoverSkillsSnapshot(workspaceRoot);
+            this._panel.webview.postMessage({
+              type: 'settingsState',
+              discoveredSkills: skillsSnapshot.skills,
+              agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+                scope,
+                filePath,
+                relativePath,
+              })),
+            });
+            break;
+          }
+          case 'createSkillTemplate': {
+            const rawName = await vscode.window.showInputBox({
+              prompt: 'Enter a kebab-case skill name (e.g. react-performance, api-security)',
+              placeHolder: 'my-skill',
+              validateInput: (value) => (value && value.trim().length > 0 ? null : 'Skill name is required'),
+            });
+            if (!rawName) break;
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const created = scaffoldSkillFile(workspaceRoot || undefined, rawName);
+            const doc = await vscode.workspace.openTextDocument(created.skillFilePath);
+            await vscode.window.showTextDocument(doc, { preview: false });
+            const refreshed = discoverSkillsSnapshot(workspaceRoot);
+            this._panel.webview.postMessage({
+              type: 'settingsState',
+              discoveredSkills: refreshed.skills,
+              agentsMdDocs: refreshed.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
+                scope,
+                filePath,
+                relativePath,
+              })),
+            });
+            break;
+          }
+          case 'openFile': {
+            const rawPath = String(data.path || data.filePath || '').trim();
+            if (rawPath) {
+              const doc = await vscode.workspace.openTextDocument(rawPath);
+              await vscode.window.showTextDocument(doc, { preview: false });
+            }
+            break;
+          }
           case 'showNotification': {
             if (data.message) {
               vscode.window.showInformationMessage(data.message);
@@ -1058,9 +1128,117 @@ export class SettingsProvider {
             await LlamaUpdateService.initialize(this._context).clearSkippedBuild();
             break;
           }
+          case 'getRuntimes': {
+            await RuntimeManagerService.initialize(this._context).fetchRuntimes();
+            break;
+          }
+          case 'installRuntime': {
+            await RuntimeManagerService.initialize(this._context).installRuntime({
+              runtimeId: data.runtimeId,
+              backend: data.backend,
+              releaseTag: data.releaseTag,
+              downloadUrl: data.downloadUrl,
+              endpointUrl: data.endpointUrl,
+              customName: data.customName,
+              localPath: data.localPath,
+            });
+            break;
+          }
+          case 'selectDefaultRuntime': {
+            await RuntimeManagerService.initialize(this._context).selectDefaultRuntime({
+              runtimeId: data.runtimeId,
+              backend: data.backend,
+            });
+            break;
+          }
+          case 'removeRuntime': {
+            await RuntimeManagerService.initialize(this._context).removeRuntime({
+              runtimeId: data.runtimeId,
+              backend: data.backend,
+            });
+            break;
+          }
           case 'openExternalUrl': {
             if (typeof data.url === 'string' && /^https:\/\//i.test(data.url)) {
               await vscode.env.openExternal(vscode.Uri.parse(data.url));
+            }
+            break;
+          }
+          case 'getApiKeys': {
+            try {
+              const fetch = (await import('node-fetch')).default;
+              const res = await fetch('http://127.0.0.1:47990/v1/auth/keys');
+              if (res.ok) {
+                const body = await res.json() as any;
+                this._panel.webview.postMessage({
+                  type: 'apiKeysLoaded',
+                  keys: body.data || [],
+                  authRequired: Boolean(body.auth_required)
+                });
+              }
+            } catch (err: any) {
+              console.error('[SettingsProvider] getApiKeys error:', err);
+            }
+            break;
+          }
+          case 'createApiKey': {
+            try {
+              const fetch = (await import('node-fetch')).default;
+              const res = await fetch('http://127.0.0.1:47990/v1/auth/keys', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ label: data.label || 'Default' })
+              });
+              if (res.ok) {
+                const body = await res.json() as any;
+                this._panel.webview.postMessage({
+                  type: 'apiKeyCreated',
+                  key: body.key,
+                  item: body
+                });
+                vscode.window.showInformationMessage(`Astrolabe API Key created: ${body.label}`);
+              } else {
+                vscode.window.showErrorMessage(`Failed to create API key: HTTP ${res.status}`);
+              }
+            } catch (err: any) {
+              vscode.window.showErrorMessage(`Failed to create API key: ${err.message}`);
+            }
+            break;
+          }
+          case 'revokeApiKey': {
+            try {
+              const fetch = (await import('node-fetch')).default;
+              const res = await fetch(`http://127.0.0.1:47990/v1/auth/keys/${encodeURIComponent(data.id)}`, {
+                method: 'DELETE'
+              });
+              if (res.ok) {
+                this._panel.webview.postMessage({
+                  type: 'apiKeyRevoked',
+                  id: data.id
+                });
+                vscode.window.showInformationMessage('Astrolabe API Key revoked.');
+              }
+            } catch (err: any) {
+              vscode.window.showErrorMessage(`Failed to revoke key: ${err.message}`);
+            }
+            break;
+          }
+          case 'toggleAuthRequired': {
+            try {
+              const fetch = (await import('node-fetch')).default;
+              const res = await fetch('http://127.0.0.1:47990/v1/auth/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ auth_required: Boolean(data.authRequired) })
+              });
+              if (res.ok) {
+                this._panel.webview.postMessage({
+                  type: 'authRequiredToggled',
+                  authRequired: Boolean(data.authRequired)
+                });
+              }
+            } catch (err: any) {
+              console.error('[SettingsProvider] toggleAuthRequired error:', err);
             }
             break;
           }
@@ -1100,7 +1278,7 @@ export class SettingsProvider {
         this._panel.webview.postMessage({ type: 'localModels', models });
         this._panel.webview.postMessage({ type: 'daemonStatus', isRunning: true });
         try {
-          const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider');
+          const { ExovonSidebarProvider } = await import('./ExovonSidebarProvider.js');
           ExovonSidebarProvider.getInstance()?.postMessage({ type: 'localModels', models });
         } catch {}
         return models;
@@ -1142,7 +1320,7 @@ export class SettingsProvider {
     // Inject __EXOVON_PAGE__ and window flags so React mounts SettingsApp full viewport
     webviewHtml = webviewHtml.replace('<head>', `<head>\n<script>window.__EXOVON_PAGE__ = "settings"; window.__IS_SEPARATE_WINDOW__ = true;</script>`);
 
-    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource} data:; script-src ${webview.cspSource} 'unsafe-inline' https://sdk.cashfree.com; img-src ${webview.cspSource} https: data:; connect-src ${webview.cspSource} https: https://*.cashfree.com; frame-src ${webview.cspSource} https://*.cashfree.com;">`;
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; font-src ${webview.cspSource} data:; script-src ${webview.cspSource} 'unsafe-inline' https://sdk.cashfree.com; img-src ${webview.cspSource} https: data:; connect-src ${webview.cspSource} https: http://127.0.0.1:47990 http://localhost:47990 https://*.cashfree.com; frame-src ${webview.cspSource} https://*.cashfree.com;">`;
     webviewHtml = webviewHtml.replace('<head>', `<head>\n    ${cspMeta}`);
 
     return webviewHtml;

@@ -18,6 +18,16 @@ pub struct ImageGenerationRequest {
     #[serde(default)]
     pub cfg_scale: Option<f32>,
     #[serde(default)]
+    pub sampler: Option<String>,
+    #[serde(default, alias = "flowShift")]
+    pub flow_shift: Option<f32>,
+    #[serde(default)]
+    pub sigmas: Option<String>,
+    #[serde(default, alias = "vaeTiling")]
+    pub vae_tiling: Option<bool>,
+    #[serde(default, alias = "offloadToCpu")]
+    pub offload_to_cpu: Option<bool>,
+    #[serde(default)]
     pub clip_path: Option<String>,
     #[serde(default)]
     pub vae_path: Option<String>,
@@ -53,6 +63,16 @@ pub struct ImageEditRequest {
     pub steps: Option<u32>,
     #[serde(default)]
     pub cfg_scale: Option<f32>,
+    #[serde(default)]
+    pub sampler: Option<String>,
+    #[serde(default, alias = "flowShift")]
+    pub flow_shift: Option<f32>,
+    #[serde(default)]
+    pub sigmas: Option<String>,
+    #[serde(default, alias = "vaeTiling")]
+    pub vae_tiling: Option<bool>,
+    #[serde(default, alias = "offloadToCpu")]
+    pub offload_to_cpu: Option<bool>,
     #[serde(default)]
     pub strength: Option<f32>,
     #[serde(default, alias = "diffusionFlashAttn", alias = "flashAttn", alias = "flash_attn")]

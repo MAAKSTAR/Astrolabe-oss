@@ -77,6 +77,10 @@ describe('toolStepMetadata', () => {
       resolveToolStepMeta({ type: 'tool', toolName: 'listDir', content: JSON.stringify({ relativePath: 'src/utils' }) })
     ).toMatchObject({ iconKind: 'listDir', actionVerb: 'List', targetDisplay: 'src/utils' });
 
+    expect(
+      resolveToolStepMeta({ type: 'tool', toolName: 'listDir', content: JSON.stringify({ relativePath: '.' }) })
+    ).toMatchObject({ iconKind: 'listDir', actionVerb: 'List', targetDisplay: 'workspace root' });
+
     const viewMeta = resolveToolStepMeta({
       type: 'tool',
       toolName: 'viewFile',
@@ -164,6 +168,16 @@ describe('toolStepMetadata', () => {
     ).toMatchObject({ iconKind: 'cloudDeploy', actionVerb: 'Deploy', targetDisplay: 'my-app' });
 
     expect(
+      resolveToolStepMeta({ type: 'tool', toolName: 'runCommand', content: JSON.stringify({ command: 'cd /home/maakstar/TEST5 && pytest' }) })
+    ).toMatchObject({
+      iconKind: 'terminal',
+      actionVerb: 'Run command',
+      targetDisplay: '',
+      isCommand: true,
+      commandText: 'cd /home/maakstar/TEST5 && pytest',
+    });
+
+    expect(
       resolveToolStepMeta({ type: 'tool', toolName: 'sendTerminalInput', content: JSON.stringify({ processId: 'proc-1', input: 'y' }) })
     ).toMatchObject({ iconKind: 'terminal', actionVerb: 'Terminal Input', targetDisplay: '"y" → proc-1', isCommand: false });
 
@@ -209,5 +223,21 @@ describe('toolStepMetadata', () => {
 
     expect(canonicalizeToolName('fetch_url')).toBe('fetchWebPage');
     expect(canonicalizeToolName('get_chat_history')).toBe('getChatHistory');
+  });
+
+  it('maps compactContext aliases to compact icon without exposing raw JSON targets', () => {
+    expect(canonicalizeToolName('compactContext')).toBe('compactContext');
+    expect(canonicalizeToolName('context_compaction')).toBe('compactContext');
+    expect(canonicalizeToolName('kv-compact')).toBe('compactContext');
+
+    const meta = resolveToolStepMeta({
+      type: 'tool',
+      toolName: 'compactContext',
+      content: '{"messages":[1,2,3]}',
+      targetDisplay: '~4,800 → ~620 tokens (-4,180)',
+    });
+    expect(meta.iconKind).toBe('compact');
+    expect(meta.actionVerb).toBe('Compacted context');
+    expect(meta.targetDisplay).toBe('~4,800 → ~620 tokens (-4,180)');
   });
 });

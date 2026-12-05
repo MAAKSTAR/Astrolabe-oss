@@ -112,4 +112,137 @@ describe('ModelPreferencesStore', () => {
         expect(explicitOverride.temperature).toBe(0.9);
         expect(explicitOverride.n_gpu_layers).toBe(42);
     });
+
+    it('maps nGPULayers to -1 (Full GPU Offload) when nGPULayers >= totalLayers', () => {
+        const fullOffload = buildDaemonLoadPayload(
+            'LiquidAI/LFM2.5-24B-A2B-GGUF/LFM2.5-24B-A2B-QAD-Q4_0.gguf',
+            { nGPULayers: 40, totalLayers: 40 },
+        );
+        expect(fullOffload.n_gpu_layers).toBe(-1);
+    });
+
+    it('persists runtimeId, tensorParallelSize, and gpuMemoryUtilization and maps them to daemon load payload', () => {
+        const storePath = makeStorePath();
+        saveModelPreference(
+            '/models/Qwen3-30B-A3B-HF',
+            {
+                modality: 'llm',
+                runtime_id: 'vllm',
+                tensor_parallel_size: 2,
+                gpu_memory_utilization: 0.9,
+            } as any,
+            storePath,
+        );
+
+        const saved = getModelPreference('local:Qwen3-30B-A3B-HF', storePath);
+        expect(saved).toMatchObject({
+            runtimeId: 'vllm',
+            tensorParallelSize: 2,
+            gpuMemoryUtilization: 0.9,
+        });
+
+        const payloadFromSaved = buildDaemonLoadPayload('local:Qwen3-30B-A3B-HF', {}, saved);
+        expect(payloadFromSaved).toMatchObject({
+            runtime_id: 'vllm',
+            tensor_parallel_size: 2,
+            gpu_memory_utilization: 0.9,
+        });
+
+        const payloadWithOverride = buildDaemonLoadPayload(
+            'local:Qwen3-30B-A3B-HF',
+            { runtimeId: 'sglang', tensorParallelSize: 4, gpuMemoryUtilization: 0.85 },
+            saved,
+        );
+        expect(payloadWithOverride.runtime_id).toBe('sglang');
+        expect(payloadWithOverride.tensor_parallel_size).toBe(4);
+        expect(payloadWithOverride.gpu_memory_utilization).toBe(0.85);
+    });
+
+    it('persists sampling and penalty fields including zero values and normalizes snake_case keys', () => {
+        const storePath = makeStorePath();
+        saveModelPreference(
+            'local:Inkling-2-Mini-UD-IQ4_XS.gguf',
+            {
+                temperature: 0,
+                top_p: 1.0,
+                top_k: 0,
+                min_p: 0,
+                repeat_penalty: 1.0,
+                frequency_penalty: 0,
+                presence_penalty: 0,
+            } as any,
+            storePath,
+        );
+
+        const saved = getModelPreference('Inkling-2-Mini-UD-IQ4_XS.gguf', storePath);
+        expect(saved).toMatchObject({
+            temperature: 0,
+            topP: 1.0,
+            topK: 0,
+            minP: 0,
+            repeatPenalty: 1.0,
+            frequencyPenalty: 0,
+            presencePenalty: 0,
+        });
+    });
+
+    it('normalizes and forwards Qwen4 PLE/SSD offload and MTP speculative decoding fields without affecting non-Qwen4 defaults', () => {
+        const storePath = makeStorePath();
+        saveModelPreference(
+            '/models/Qwen4-26B-A4B-Q4_K_M-00001-of-00002.gguf',
+            {
+                lazy_mode: 'on',
+                offload_ple_to_cpu: true,
+                ple_path: '  /models/engram/qwen4.gguf_file  ',
+                override_tensor: '  blk\\.0\\.ffn=CPU  ',
+                speculative_type: 'draft-mtp',
+                spec_draft_n_max: 3,
+                spec_draft_n_min: 0,
+                lookup_cache_path: '  /tmp/ngram.bin  ',
+            } as any,
+            storePath,
+        );
+
+        const saved = getModelPreference('local:Qwen4-26B-A4B-Q4_K_M-00001-of-00002.gguf', storePath);
+        expect(saved).toMatchObject({
+            lazyMode: 'on',
+            offloadPleToCpu: true,
+            plePath: '/models/engram/qwen4.gguf_file',
+            overrideTensor: 'blk\\.0\\.ffn=CPU',
+            speculativeType: 'draft-mtp',
+            specDraftNMax: 3,
+            specDraftNMin: 0,
+            lookupCachePath: '/tmp/ngram.bin',
+        });
+
+        const loadPayload = buildDaemonLoadPayload('local:Qwen4-26B-A4B-Q4_K_M-00001-of-00002.gguf', {}, saved);
+        expect(loadPayload).toMatchObject({
+            lazy_mode: 'on',
+            offload_ple_to_cpu: true,
+            ple_path: '/models/engram/qwen4.gguf_file',
+            override_tensor: 'blk\\.0\\.ffn=CPU',
+            speculative_type: 'draft-mtp',
+            spec_draft_n_max: 3,
+            spec_draft_n_min: 0,
+            lookup_cache_path: '/tmp/ngram.bin',
+        });
+
+        const explicitOverride = buildDaemonLoadPayload(
+            'local:Qwen4-26B-A4B-Q4_K_M-00001-of-00002.gguf',
+            { lazyMode: 'off', offloadPleToCpu: false, plePath: '  ' },
+            saved,
+        );
+        expect(explicitOverride.lazy_mode).toBe('off');
+        expect(explicitOverride.offload_ple_to_cpu).toBe(false);
+
+        const nonQwenPayload = buildDaemonLoadPayload('local:Llama-3.2-3B-Q4_K_M.gguf', {});
+        expect(nonQwenPayload.lazy_mode).toBeUndefined();
+        expect(nonQwenPayload.offload_ple_to_cpu).toBeUndefined();
+        expect(nonQwenPayload.ple_path).toBeUndefined();
+        expect(nonQwenPayload.override_tensor).toBeUndefined();
+        expect(nonQwenPayload.speculative_type).toBeUndefined();
+        expect(nonQwenPayload.spec_draft_n_max).toBeUndefined();
+        expect(nonQwenPayload.spec_draft_n_min).toBeUndefined();
+        expect(nonQwenPayload.lookup_cache_path).toBeUndefined();
+    });
 });

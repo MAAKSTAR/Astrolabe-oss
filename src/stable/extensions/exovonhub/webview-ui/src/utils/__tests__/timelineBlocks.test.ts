@@ -1,0 +1,46 @@
+import { describe, expect, it } from 'vitest';
+import { partitionTimelineIntoBlocks } from '../timelineBlocks';
+import type { TimelineEvent } from '../../types';
+
+describe('partitionTimelineIntoBlocks', () => {
+  it('interleaves Thought -> Text -> Tool -> Text chronologically', () => {
+    const timeline: TimelineEvent[] = [
+      { id: 't1', type: 'think', status: 'success', content: 'Checking workspace...' },
+      { id: 'txt1', type: 'text', status: 'success', content: 'Let me inspect the directory first.' },
+      { id: 'tool1', type: 'tool', status: 'success', toolName: 'listDir', content: '{"relativePath":"."}' },
+      { id: 'tool2', type: 'tool', status: 'success', toolName: 'viewFile', content: '{"relativePath":"package.json"}' },
+      { id: 'txt2', type: 'text', status: 'success', content: 'Here is what I found in package.json.' },
+    ];
+
+    const blocks = partitionTimelineIntoBlocks(timeline);
+    expect(blocks).toHaveLength(4);
+    expect(blocks[0]).toMatchObject({ kind: 'steps', items: [timeline[0]] });
+    expect(blocks[1]).toMatchObject({
+      kind: 'text',
+      id: 'txt1',
+      content: 'Let me inspect the directory first.',
+      isLastText: false,
+    });
+    expect(blocks[2]).toMatchObject({ kind: 'steps', items: [timeline[2], timeline[3]] });
+    expect(blocks[3]).toMatchObject({
+      kind: 'text',
+      id: 'txt2',
+      content: 'Here is what I found in package.json.',
+      isLastText: true,
+    });
+  });
+
+  it('skips whitespace-only text segments and returns steps-only for legacy timelines', () => {
+    const legacy: TimelineEvent[] = [
+      { id: 't1', type: 'think', status: 'success', content: 'Plan' },
+      { id: 'txt-empty', type: 'text', status: 'success', content: '   \n  ' },
+      { id: 'tool1', type: 'tool', status: 'success', toolName: 'searchWeb', content: '{}' },
+    ];
+    const blocks = partitionTimelineIntoBlocks(legacy);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0].kind).toBe('steps');
+    if (blocks[0].kind === 'steps') {
+      expect(blocks[0].items).toHaveLength(2);
+    }
+  });
+});

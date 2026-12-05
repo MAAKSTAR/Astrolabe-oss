@@ -1,9 +1,13 @@
-import * as http from 'http';
-import * as https from 'https';
 import * as vscode from 'vscode';
-import { buildOpenAiPayload } from './modelMapper';
 import { classifyDiffusionModel } from './DiffusionChatService';
 import { sanitizeMemoryText } from './ProjectMemoryService';
+import { ThoughtAnswerStreamRouter } from './openAiStreamHelpers';
+import {
+  CompactionProgressEvent,
+  streamGeminiCompaction,
+  streamOpenAiCompaction,
+  StreamCompactionResult,
+} from './contextCompactionStream';
 
 const MAX_COMPACTION_INPUT_CHARS = 28000;
 const MAX_SINGLE_TURN_CHARS = 3500;
@@ -20,6 +24,7 @@ export interface CompactableMessage {
     toolName?: string;
     title?: string;
     status?: string;
+    content?: string;
     output?: string;
   }>;
 }
@@ -30,12 +35,14 @@ export interface CompactContextParams {
   context?: vscode.ExtensionContext;
   maxContextTokens?: number;
   reportedContextTokens?: number;
+  onProgress?: (ev: CompactionProgressEvent) => void;
   customLlmCall?: (systemPrompt: string, userPrompt: string) => Promise<string>;
 }
 
 export interface CompactContextResult {
   success: boolean;
   compactedSummary: string;
+  reasoningSummary?: string;
   beforeTokens: number;
   afterTokens: number;
   anchorMessageId?: string;
@@ -92,11 +99,22 @@ export function formatMessagesForCompaction(
 
   const lines: string[] = [];
   for (const msg of activeSlice) {
+    if (msg?.timeline?.some((ev) => ev?.toolName === 'compactContext' && ev?.status === 'running')) {
+      continue;
+    }
+
     const roleLabel = msg.contextMarkerType === 'compacted'
       ? 'PRIOR COMPACTED BRIEF'
       : String(msg.sender || msg.role || 'user').toUpperCase();
 
-    const body = stripMediaPayloadsForCompaction(msg.text || '');
+    const fallbackTimelineText = Array.isArray(msg.timeline)
+      ? msg.timeline
+          .filter((ev) => ev?.type === 'text' && typeof ev.content === 'string' && ev.content.trim().length > 0)
+          .map((ev) => ev.content!.trim())
+          .join('\n\n')
+      : '';
+    const rawBodyText = (msg.text && msg.text.trim()) ? msg.text : fallbackTimelineText;
+    const body = stripMediaPayloadsForCompaction(rawBodyText);
     const clippedBody = body.length > MAX_SINGLE_TURN_CHARS
       ? `${body.slice(0, MAX_SINGLE_TURN_CHARS)}\n...[turn trimmed]`
       : body;
@@ -141,54 +159,12 @@ export function buildCompactionPrompts(transcript: string): { systemPrompt: stri
     '- Conversational chatter, greetings, apologies, and redundant repetition',
     '- Verbose raw tool outputs or long directory listings once key facts are extracted',
     '- Superseded false starts and obsolete intermediate debugging noise',
-    'Format strictly as dense markdown bullets under concise headings under 700 words. Do not output <thought> commentary or preamble.',
+    'Output concise, structured markdown bullets under clear headings (under 700 words) for the final working-memory brief.',
   ].join('\n');
 
   const userPrompt = `Compact the following conversation context now. Preserve every necessary fact to continue working without re-reading old turns, and discard everything unnecessary:\n\n<CONVERSATION>\n${transcript}\n</CONVERSATION>`;
 
   return { systemPrompt, userPrompt };
-}
-
-/** Parse SSE streams OR standard OpenAI JSON completion payloads cleanly. */
-function parseOpenAiCompletionResponse(rawBody: string): string {
-  const trimmed = rawBody.trim();
-  if (!trimmed) {
-    return '';
-  }
-
-  if (!trimmed.startsWith('data:')) {
-    try {
-      const json = JSON.parse(trimmed);
-      const choiceText = json?.choices?.[0]?.message?.content ?? json?.choices?.[0]?.text ?? '';
-      if (typeof choiceText === 'string' && choiceText.trim()) {
-        return choiceText;
-      }
-    } catch {
-      // Fall through to SSE parser in case leading comments exist
-    }
-  }
-
-  let collected = '';
-  for (const line of trimmed.split(/\r?\n/)) {
-    const cleanLine = line.trim();
-    if (!cleanLine.startsWith('data:')) {
-      continue;
-    }
-    const payload = cleanLine.slice(5).trim();
-    if (!payload || payload === '[DONE]') {
-      continue;
-    }
-    try {
-      const chunk = JSON.parse(payload);
-      const piece = chunk?.choices?.[0]?.delta?.content ?? chunk?.choices?.[0]?.message?.content ?? '';
-      if (typeof piece === 'string') {
-        collected += piece;
-      }
-    } catch {
-      // Skip malformed partial chunk
-    }
-  }
-  return collected;
 }
 
 async function resolveOpenAiEndpoint(
@@ -260,8 +236,11 @@ async function callActiveLlmForCompaction(
   systemPrompt: string,
   userPrompt: string,
   context?: vscode.ExtensionContext,
-): Promise<string> {
+  onProgress?: (ev: CompactionProgressEvent) => void,
+): Promise<StreamCompactionResult> {
   const config = vscode.workspace.getConfiguration('exovonhub');
+  const configuredMaxTokens = config.get<number>('localMaxTokens');
+  const maxTokens = Math.max(4096, Math.min(8192, configuredMaxTokens || 4096));
 
   if (model.startsWith('gemini') || model.startsWith('gemma')) {
     const secretKey = context ? ((await context.secrets.get('EXOVON_PAT')) || '') : '';
@@ -276,70 +255,48 @@ async function callActiveLlmForCompaction(
           })
         : new GoogleGenAI({ apiKey });
 
-      const response = await ai.models.generateContent({
+      return streamGeminiCompaction({
+        ai,
         model,
-        config: { systemInstruction: systemPrompt, maxOutputTokens: 1536, temperature: 0.2 },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        systemPrompt,
+        userPrompt,
+        maxTokens,
+        onProgress,
       });
-      return response.text || '';
     }
   }
 
   const endpoint = await resolveOpenAiEndpoint(model, config, context);
-  const openAiMessages = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ];
-  const payloadObj = {
-    ...buildOpenAiPayload(endpoint.targetModel, openAiMessages, []),
-    temperature: 0.2,
-    max_tokens: 1536,
-  };
-  const payload = JSON.stringify(payloadObj);
-  const transport = endpoint.isHttps ? https : http;
-
-  const rawBody = await new Promise<string>((resolve, reject) => {
-    const req = transport.request(
-      {
-        hostname: endpoint.hostname,
-        port: endpoint.port,
-        path: endpoint.path,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${endpoint.apiKey}`,
-          'Content-Length': Buffer.byteLength(payload),
-        },
-        timeout: 90000,
-      },
-      (res) => {
-        let data = '';
-        res.on('data', (chunk) => {
-          data += chunk.toString('utf8');
-        });
-        res.on('end', () => {
-          if (res.statusCode && res.statusCode >= 400) {
-            reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 300)}`));
-            return;
-          }
-          resolve(data);
-        });
-      },
-    );
-    req.on('error', reject);
-    req.on('timeout', () => {
-      req.destroy(new Error('Compaction request timed out'));
-    });
-    req.write(payload);
-    req.end();
+  return streamOpenAiCompaction({
+    endpoint,
+    systemPrompt,
+    userPrompt,
+    maxTokens,
+    onProgress,
   });
+}
 
-  return parseOpenAiCompletionResponse(rawBody);
+function routeCustomCompactionResponse(
+  rawResponse: string,
+  onProgress?: (ev: CompactionProgressEvent) => void,
+): StreamCompactionResult {
+  const router = new ThoughtAnswerStreamRouter();
+  const first = router.push(rawResponse || '');
+  const tail = router.flush();
+  const reasoning = first.reasoning + tail.reasoning;
+  const output = first.answer + tail.answer;
+  if (reasoning) {
+    onProgress?.({ type: 'reasoning', text: reasoning });
+  }
+  if (output) {
+    onProgress?.({ type: 'output', text: output });
+  }
+  return { reasoning, output };
 }
 
 /** Prompt the active LLM to distill conversation turns into essential KV working memory. */
 export async function compactConversationWithLlm(params: CompactContextParams): Promise<CompactContextResult> {
-  const { model, messages, context, maxContextTokens = 131072, customLlmCall } = params;
+  const { model, messages, context, maxContextTokens = 131072, customLlmCall, onProgress } = params;
 
   if (!model || classifyDiffusionModel(model).isDiffusion) {
     return {
@@ -370,15 +327,17 @@ export async function compactConversationWithLlm(params: CompactContextParams): 
   const { systemPrompt, userPrompt } = buildCompactionPrompts(transcript);
 
   try {
-    const rawResponse = customLlmCall
-      ? await customLlmCall(systemPrompt, userPrompt)
-      : await callActiveLlmForCompaction(model, systemPrompt, userPrompt, context);
+    const streamed = customLlmCall
+      ? routeCustomCompactionResponse(await customLlmCall(systemPrompt, userPrompt), onProgress)
+      : await callActiveLlmForCompaction(model, systemPrompt, userPrompt, context, onProgress);
 
-    const cleaned = cleanCompactedOutput(rawResponse);
+    const reasoningSummary = stripMediaPayloadsForCompaction(streamed.reasoning.trim()) || undefined;
+    const cleaned = cleanCompactedOutput(streamed.output);
     if (!cleaned) {
       return {
         success: false,
         compactedSummary: '',
+        ...(reasoningSummary ? { reasoningSummary } : {}),
         beforeTokens,
         afterTokens: beforeTokens,
         anchorMessageId,
@@ -391,6 +350,7 @@ export async function compactConversationWithLlm(params: CompactContextParams): 
     return {
       success: true,
       compactedSummary: sanitized,
+      ...(reasoningSummary ? { reasoningSummary } : {}),
       beforeTokens,
       afterTokens: estimateTokenCount(sanitized),
       anchorMessageId,

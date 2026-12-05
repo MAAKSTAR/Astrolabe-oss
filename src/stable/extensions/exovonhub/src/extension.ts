@@ -15,6 +15,7 @@ import { ApiService } from './agent/ApiService';
 import { EngineStatusBarManager } from './agent/EngineStatusBarManager';
 import { DaemonManager } from './agent/DaemonManager';
 import { LlamaUpdateService } from './agent/LlamaUpdateService';
+import { RuntimeManagerService } from './agent/RuntimeManagerService';
 
 let sidebarProvider: ExovonSidebarProvider | undefined;
 let brainCoordinator: BrainCoordinator | undefined;
@@ -37,6 +38,10 @@ export async function activate(context: vscode.ExtensionContext) {
 	const llamaUpdateService = LlamaUpdateService.initialize(context);
 	context.subscriptions.push(llamaUpdateService);
 	llamaUpdateService.startBackgroundMonitor();
+
+	// Initialize universal multi-runtime manager service
+	const runtimeManagerService = RuntimeManagerService.initialize(context);
+	context.subscriptions.push(runtimeManagerService);
 
 	// Auto-set default theme on first run (non-blocking)
 	const isFirstRun = context.globalState.get<boolean>('astrolabe.isFirstThemeRun', true);

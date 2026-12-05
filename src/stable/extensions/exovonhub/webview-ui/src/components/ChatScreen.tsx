@@ -20,13 +20,71 @@ import {
 import {
   TerminalCommandIcon,
   CodeEditIcon,
-  PlanIcon,
-  StepStatusBadge,
-  ToolStepIcon
+  PlanIcon
 } from './icons/AnimatedToolIcons';
-import { resolveToolStepMeta } from '../utils/toolStepMetadata';
+import { TaskProgressCard } from './TaskProgressCard';
+import { LinkChoicePopover } from './LinkChoicePopover';
+import { ReasoningPopover } from './ReasoningPopover';
+import { AtMentionPopover, type AtMentionCandidate } from './AtMentionPopover';
+import { SlashCommandPopover } from './SlashCommandPopover';
+import type { ReasoningCapabilities, ReasoningEffort, ReasoningMode } from '../utils/reasoningSupport';
+import { applyAtMentionReplacement, detectAtMentionQuery, scoreWorkspaceFuzzy } from '../utils/fuzzyFileMatch';
+import {
+  applySlashReplacement,
+  buildSlashOptions,
+  detectSlashQuery,
+  type SkillSummary,
+  type SlashCommandOption,
+} from '../utils/slashCommandMatch';
+import { partitionTimelineIntoBlocks } from '../utils/timelineBlocks';
 
-function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }: { content: string; chatEndRef?: React.RefObject<HTMLDivElement | null>, disableAnimation?: boolean; vscodeApi?: VsCodeApi }) {
+function renderSafeMarkdownLink(
+  href: string | undefined,
+  children: React.ReactNode,
+  vscodeApi?: VsCodeApi,
+  onSelectLink?: (url: string, e: React.MouseEvent) => void,
+) {
+  const trigger = (e: React.MouseEvent | React.KeyboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if ('nativeEvent' in e && typeof (e.nativeEvent as Event).stopImmediatePropagation === 'function') {
+      (e.nativeEvent as Event).stopImmediatePropagation();
+    }
+    if (!href) return;
+    if (href.startsWith('http://') || href.startsWith('https://')) {
+      if (onSelectLink && 'clientX' in e) {
+        onSelectLink(href, e);
+      } else if (onSelectLink) {
+        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        onSelectLink(href, { clientX: rect.left, clientY: rect.bottom } as unknown as React.MouseEvent);
+      } else {
+        vscodeApi?.postMessage({ command: 'openBrowserPreview', url: href });
+      }
+    } else {
+      vscodeApi?.postMessage({ command: 'openFile', path: href });
+    }
+  };
+
+  return (
+    <span
+      role="link"
+      tabIndex={0}
+      data-href={href}
+      title={href}
+      onClick={trigger}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          trigger(e);
+        }
+      }}
+      className="text-zinc-200 hover:text-white underline underline-offset-2 decoration-zinc-500 hover:decoration-zinc-300 cursor-pointer transition-colors"
+    >
+      {children}
+    </span>
+  );
+}
+
+function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi, onSelectLink }: { content: string; chatEndRef?: React.RefObject<HTMLDivElement | null>, disableAnimation?: boolean; vscodeApi?: VsCodeApi; onSelectLink?: (url: string, e: React.MouseEvent) => void }) {
   const [displayed, setDisplayed] = React.useState(disableAnimation ? content : '');
   const indexRef = React.useRef(disableAnimation ? content.length : 0);
 
@@ -45,7 +103,7 @@ function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }
     const interval = setInterval(() => {
       if (indexRef.current < content.length) {
         const remaining = content.length - indexRef.current;
-        const chunk = Math.max(2, Math.floor(remaining / 10));
+        const chunk = Math.max(8, Math.ceil(remaining / 4));
         indexRef.current = Math.min(content.length, indexRef.current + chunk);
 
         setDisplayed(content.slice(0, indexRef.current));
@@ -56,7 +114,7 @@ function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }
       } else {
         clearInterval(interval);
       }
-    }, 45);
+    }, 20);
     return () => clearInterval(interval);
   }, [content, chatEndRef, disableAnimation]);
 
@@ -89,7 +147,7 @@ function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }
           ul: ({ children }) => <ul className="list-disc list-inside space-y-1.5 my-2.5 text-[15px] text-zinc-200 pl-1 leading-[1.6]">{children}</ul>,
           ol: ({ children }) => <ol className="list-decimal list-inside space-y-1.5 my-2.5 text-[15px] text-zinc-200 pl-1 leading-[1.6]">{children}</ol>,
           li: ({ children }) => <li className="text-[15px] leading-[1.6] text-zinc-200">{children}</li>,
-          blockquote: ({ children }) => <blockquote className="my-3 border-l-2 border-cyan-500/70 bg-zinc-900/60 py-2 px-3.5 rounded-r-lg text-zinc-300 text-[14.5px] leading-relaxed italic">{children}</blockquote>,
+          blockquote: ({ children }) => <blockquote className="my-3 border-l-2 border-white/25 bg-zinc-900/60 py-2 px-3.5 rounded-r-lg text-zinc-300 text-[14.5px] leading-relaxed italic">{children}</blockquote>,
           table: ({ children }) => (
             <div className="my-3 overflow-x-auto rounded-xl border border-white/10 bg-zinc-950/60">
               <table className="w-full text-left text-[13.5px] border-collapse font-sans">{children}</table>
@@ -101,24 +159,7 @@ function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }
           th: ({ children }) => <th className="px-3.5 py-2.5 font-medium">{children}</th>,
           td: ({ children }) => <td className="px-3.5 py-2.5 text-zinc-200">{children}</td>,
           hr: () => <hr className="my-4 border-white/10" />,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              onClick={(e) => {
-                e.preventDefault();
-                if (href) {
-                  if (href.startsWith('http://') || href.startsWith('https://')) {
-                    vscodeApi?.postMessage({ command: 'openBrowserPreview', url: href });
-                  } else {
-                    vscodeApi?.postMessage({ command: 'openFile', path: href });
-                  }
-                }
-              }}
-              className="text-sky-400 hover:text-sky-300 underline underline-offset-2 cursor-pointer transition-colors"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => renderSafeMarkdownLink(href, children, vscodeApi, onSelectLink),
           code({ inline, className, children, ...props }: React.ComponentPropsWithoutRef<'code'> & { inline?: boolean; node?: unknown }) {
             const match = /language-(\w+)/.exec(className || '');
             if (!inline && match) {
@@ -162,19 +203,16 @@ function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi }
                     vscodeApi?.postMessage({ command: 'openFile', path: rawText });
                   }}
                   title={`Click to open ${rawText}`}
-                  className="bg-sky-500/10 hover:bg-sky-500/20 text-sky-300 hover:text-sky-200 px-1.5 py-0.5 rounded border border-sky-500/30 font-mono text-[13px] font-medium cursor-pointer transition-all inline-flex items-center gap-1 group shadow-sm hover:shadow"
+                  className="bg-white/[0.06] hover:bg-white/[0.11] text-zinc-200 hover:text-white px-1.5 py-0.5 rounded font-mono text-[12.5px] cursor-pointer transition-colors inline-block underline decoration-white/25 hover:decoration-white/50 underline-offset-2"
                   {...props}
                 >
-                  <span>{children}</span>
-                  <svg className="w-3.5 h-3.5 opacity-60 group-hover:opacity-100 transition-opacity" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                  </svg>
+                  {children}
                 </code>
               );
             }
 
             return (
-              <code className="bg-zinc-850 px-1.5 py-0.5 rounded border border-white/10 text-sky-300 font-mono text-[13px] font-medium" {...props}>
+              <code className="bg-white/[0.06] px-1.5 py-0.5 rounded text-zinc-200 font-mono text-[12.5px] font-normal" {...props}>
                 {children}
               </code>
             );
@@ -216,6 +254,14 @@ interface ChatScreenProps {
   selectedModel?: string;
   inspectorActive?: boolean;
   handleModelChange?: (model: string) => void;
+  reasoningCapabilities?: ReasoningCapabilities;
+  reasoningMode?: ReasoningMode;
+  reasoningEffort?: ReasoningEffort;
+  onChangeReasoningMode?: (mode: ReasoningMode) => void;
+  onChangeReasoningEffort?: (effort: ReasoningEffort) => void;
+  discoveredSkills?: SkillSummary[];
+  selectedSkills?: string[];
+  setSelectedSkills?: React.Dispatch<React.SetStateAction<string[]>>;
   attachedImages?: string[];
   setAttachedImages?: React.Dispatch<React.SetStateAction<string[]>>;
   quotaInfo?: { usedPercentage: number, dailyLimit: number, tokensUsed: number, currentTier: string, modelsUsed: string[], resetsIn: string } | null;
@@ -252,318 +298,7 @@ type ExtendedChatMessage = Message & {
 
 
 
-function TaskProgressCard({ msg }: { msg: Message }) {
-  // 1. Robust Working State Detection
-  const isCancelled = Boolean(msg.isCancelled);
-  const hasTimeline = Boolean(msg.timeline && msg.timeline.length > 0);
-  const hasRunningTimelineEvent = Boolean(hasTimeline && msg.timeline?.some((e: any) => e.status === 'running' || e.status === 'pending'));
-  const hasRunningPlanStep = Boolean(msg.planSteps && msg.planSteps.some((s: any) => s.status === 'running' || s.status === 'pending'));
-  
-  // Active if message is not ended yet or has running events (and not stopped by user)
-  const isWorking = !isCancelled && !msg.endTime && (hasRunningTimelineEvent || hasRunningPlanStep || !msg.text);
 
-  // 2. Robust Error Detection across Timeline Events and Plan Steps
-  // If stopped by user, do not scream failure or treat aborts as system errors
-  const hasFailedEvent = Boolean(!isCancelled && hasTimeline && msg.timeline?.some((e: any) => 
-    (e.status === 'failed' || e.status === 'error') && 
-    (e.content && (
-      e.content.includes('❌') || 
-      e.content.includes('API ERROR') || 
-      e.content.includes('ORCHESTRATION ERROR') || 
-      e.content.includes('EXECUTION FAILED') ||
-      e.content.includes('Command failed with exit code') ||
-      e.content.includes('Error:') ||
-      e.content.includes('ERR_')
-    )) ||
-    (e.title && (
-      e.title.includes('ERROR') || 
-      e.title.includes('FAILED') || 
-      e.title.includes('CRASH')
-    ))
-  ));
-
-  const hasFailedPlanStep = Boolean(!isCancelled && msg.planSteps && msg.planSteps.some((s: any) => s.status === 'failed'));
-  const hasError = !isCancelled && (hasFailedEvent || hasFailedPlanStep);
-
-  // 3. Card Collapsed State
-  // Card is EXPANDED while actively working, AUTOMATICALLY COLLAPSED when finished, stopped, or errored
-  const [isCollapsed, setIsCollapsed] = React.useState(!isWorking);
-
-  React.useEffect(() => {
-    if (isWorking) {
-      setIsCollapsed(false); // Stay expanded while agent is actively working
-    } else {
-      setIsCollapsed(true);  // Automatically collapse when finished or stopped
-    }
-  }, [isWorking, msg.endTime, isCancelled]);
-
-  // 4. Progress Calculations
-  const timelineCount = msg.timeline ? msg.timeline.length : 0;
-  const completedTimelineCount = msg.timeline ? msg.timeline.filter((e: any) => e.status === 'success' || e.status === 'done').length : 0;
-  const failedTimelineCount = !isCancelled && msg.timeline ? msg.timeline.filter((e: any) => 
-    e.status === 'failed' || 
-    e.status === 'error' || 
-    (e.content && e.content.includes('❌'))
-  ).length : 0;
-
-  return (
-    <div className="mb-3 w-full glass-component-white rounded-xl overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-500 shadow-2xl border border-white/20">
-      {/* Header Bar */}
-      <div 
-        onClick={() => setIsCollapsed(!isCollapsed)}
-        className="flex items-center justify-between px-4 py-2.5 bg-white/10 border-b border-white/20 hover:bg-white/15 cursor-pointer select-none transition-colors"
-      >
-        <div className="flex items-center gap-2">
-          <StepStatusBadge status={isWorking ? 'running' : isCancelled ? 'stopped' : hasError ? 'failed' : 'success'} />
-          <span className={`text-[12px] font-bold ${
-            isWorking 
-              ? 'glass-text-reflection text-cyan-200' 
-              : isCancelled
-              ? 'text-amber-400/90'
-              : hasError 
-              ? 'text-rose-400' 
-              : 'text-emerald-400'
-          }`}>
-            {isWorking 
-              ? 'Task in progress' 
-              : isCancelled
-              ? 'Agent Stopped by User'
-              : hasError 
-              ? `Task Failed (${failedTimelineCount > 0 ? `${failedTimelineCount} errors` : 'Error'})` 
-              : 'Task Completed'} ({completedTimelineCount}/{timelineCount})
-          </span>
-        </div>
-
-        {/* Manual Collapse / Expand Button */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setIsCollapsed(!isCollapsed);
-          }}
-          className="text-white/80 hover:text-white p-1 rounded transition-colors flex items-center gap-1.5 text-[11px] font-mono"
-          title={isCollapsed ? "Expand Details" : "Collapse Details"}
-        >
-          <span className="text-[10.5px] uppercase tracking-wider text-zinc-300 font-mono font-medium">
-            {isCollapsed ? "Expand" : "Collapse"}
-          </span>
-          <svg 
-            className={`w-3.5 h-3.5 transform transition-transform duration-200 ${isCollapsed ? '' : 'rotate-180'}`} 
-            fill="none" 
-            viewBox="0 0 24 24" 
-            stroke="currentColor" 
-            strokeWidth="2"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" d="M19 9l-7 7-7-7" />
-          </svg>
-        </button>
-      </div>
-
-      {/* Timeline Steps (Visible when not collapsed) */}
-      {!isCollapsed && msg.timeline && msg.timeline.length > 0 && (
-        <div className="p-3 space-y-0.5 relative animate-in fade-in duration-200">
-          <div className="absolute left-[23px] top-4 bottom-4 w-px border-l-2 border-dashed border-white/20 z-0"></div>
-          {msg.timeline.map((event: any) => {
-            const status = event.status || 'running';
-            const stepMeta = resolveToolStepMeta(event);
-            const { actionVerb, targetDisplay, lineInfo, parsedPayload, isCommand, commandText } = stepMeta;
-
-            const formatToolOutput = (text: string) => {
-              if (!text) return text;
-              try {
-                const parsed = JSON.parse(text);
-                if (parsed && typeof parsed === 'object') {
-                  if (typeof parsed.stdout === 'string' || typeof parsed.stderr === 'string') {
-                    const out = (parsed.stdout || '').trim();
-                    const err = (parsed.stderr || '').trim();
-                    if (out && err) return `${out}\n\n[stderr]:\n${err}`;
-                    if (out) return out;
-                    if (err) return `[stderr]:\n${err}`;
-                    if (parsed.status === 'success' || parsed.exitCode === 0) return 'Command finished with no output.';
-                  }
-                  if (parsed.result !== undefined) {
-                    return typeof parsed.result === 'string' ? parsed.result : JSON.stringify(parsed.result, null, 2);
-                  }
-                }
-              } catch {}
-              return text
-                .replace(/^File:\s*"[^"]+"\s*\(\d+\s*lines total\)\s*(Showing lines \d+ to \d+:\s*)?/i, '')
-                .replace(/^File:\s*'[^']+'\s*\(\d+\s*lines total\)\s*(Showing lines \d+ to \d+:\s*)?/i, '')
-                .trimStart();
-            };
-
-            const renderOutputLines = (rawText: string) => {
-              const formatted = formatToolOutput(rawText);
-              if (!formatted) return null;
-
-              const lines: string[] = formatted.split('\n');
-              const hasLineNumbers = lines.length > 0 && lines.some((l: string) => /^\s*\d+\s*\|\s?/.test(l));
-
-              if (hasLineNumbers) {
-                return (
-                  <div className="space-y-0.5 font-mono text-[11px] leading-relaxed">
-                    {lines.map((line: string, idx: number) => {
-                      const match = line.match(/^(\s*\d+)\s*\|\s?(.*)$/);
-                      if (match) {
-                        return (
-                          <div key={idx} className="flex hover:bg-white/[0.04] -mx-3 px-3 rounded transition-colors group/codeline">
-                            <span className="text-zinc-500 select-none w-10 text-right pr-2.5 mr-2.5 border-r border-white/10 shrink-0 font-mono">
-                              {match[1].trim()}
-                            </span>
-                            <span className="text-zinc-200 whitespace-pre overflow-x-auto">
-                              {match[2]}
-                            </span>
-                          </div>
-                        );
-                      }
-                      return (
-                        <div key={idx} className="text-zinc-400 whitespace-pre">
-                          {line}
-                        </div>
-                      );
-                    })}
-                  </div>
-                );
-              }
-
-              return <div className="whitespace-pre font-mono text-[11px] leading-relaxed text-zinc-200">{formatted}</div>;
-            };
-
-            return (
-              <details key={event.id} className="group relative z-10 animate-in fade-in slide-in-from-left-2 duration-300" open={event.status === 'running'}>
-                <summary className={`flex items-center gap-2.5 py-1.5 cursor-pointer list-none select-none hover:bg-white/5 transition-colors rounded-lg px-2 -ml-2 ${event.status === 'running' ? 'bg-zinc-800/60 border border-white/20 shadow-sm' : ''}`}>
-                  <div className="w-5 h-5 shrink-0 flex items-center justify-center rounded bg-zinc-800/90 border border-white/20 shadow-sm relative text-zinc-100">
-                    <ToolStepIcon iconKind={stepMeta.iconKind} status={status} />
-                  </div>
-
-                  {event.type === 'tool' ? (
-                    <div className="flex items-center gap-2 flex-1 min-w-0 pr-1">
-                      <span className="text-[12px] font-semibold text-zinc-200 capitalize shrink-0">
-                        {actionVerb}
-                      </span>
-                      {targetDisplay && (
-                        <span className="text-[12px] font-medium text-zinc-100 font-mono truncate max-w-[200px]" title={stepMeta.rawTarget || stepMeta.filePath || targetDisplay}>
-                          {targetDisplay}
-                        </span>
-                      )}
-                      {lineInfo && (
-                        <span className="text-[11px] font-mono text-zinc-500 font-normal shrink-0">
-                          {lineInfo}
-                        </span>
-                      )}
-                      {event.status === 'running' && (
-                        <div className="w-12 h-1 bg-zinc-800/80 rounded-full overflow-hidden shrink-0 ml-auto">
-                          <div className="w-full h-full bg-cyan-400/60 animate-pulse"></div>
-                        </div>
-                      )}
-                    </div>
-                  ) : event.type === 'think' ? (
-                    <div className="flex items-center gap-2 flex-1 min-w-0 pr-1">
-                      <span className={`text-[12px] font-semibold ${event.status === 'running' ? 'text-cyan-200' : 'text-zinc-200'} shrink-0`}>
-                        {event.status === 'running' ? 'Thinking & Planning...' : 'Think'}
-                      </span>
-                      {event.status === 'running' && (
-                        <div className="w-16 h-1 bg-zinc-800/80 rounded-full overflow-hidden shrink-0 ml-auto">
-                          <div className="w-full h-full bg-cyan-400/60 animate-pulse"></div>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 flex-1 min-w-0 pr-1">
-                      <span className="text-[12px] font-medium text-zinc-300 truncate">
-                        {event.title || event.content?.substring(0, 40)}
-                      </span>
-                    </div>
-                  )}
-
-                  <span className="transform transition-transform duration-200 group-open:rotate-180 text-[10px] text-zinc-400 ml-auto shrink-0 pl-1">
-                    ▼
-                  </span>
-                </summary>
-
-                <div className="pl-[26px] pb-3 pr-2 pt-1">
-                  {event.type === 'think' ? (
-                    <div className="text-[11.5px] leading-[1.65] text-zinc-200 font-sans whitespace-pre-wrap pl-1">
-                      {event.content?.replace(/<\/?[a-zA-Z0-9_|-]+[^>]*>/gi, '').trim()}
-                    </div>
-                  ) : event.type === 'log' ? (
-                    !isCancelled && !event.content?.includes('stopped') && !event.content?.includes('aborted') && (event.content?.includes('❌') || event.content?.includes('Failed') || event.content?.includes('SYNTAX ERROR')) ? (
-                      <div className="bg-rose-950/40 border border-rose-800/60 rounded-xl p-3 text-[11.5px] font-mono text-rose-200 overflow-x-auto whitespace-pre-wrap leading-relaxed shadow-lg">
-                        <div className="flex items-center gap-1.5 mb-1 text-rose-300 font-bold text-xs">
-                          <svg className="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                            <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
-                          </svg>
-                          <span>Error Diagnostic</span>
-                        </div>
-                        {event.content}
-                      </div>
-                    ) : (
-                      <div className="bg-zinc-800/80 border border-white/15 rounded-xl p-2.5 text-[11px] font-mono text-zinc-200 overflow-x-auto whitespace-pre-wrap shadow-sm">
-                        {event.content}
-                      </div>
-                    )
-                  ) : (
-                    <div className="bg-zinc-900/60 border border-white/10 rounded-xl overflow-hidden shadow-sm transition-all font-mono">
-                      {/* Command Bar (clean, no fake window chrome) */}
-                      {isCommand && (
-                        <div className="flex items-center justify-between px-3 py-2 bg-zinc-800/60 border-b border-white/10 text-[11.5px] text-zinc-100">
-                          <div className="flex items-center gap-2 overflow-x-auto select-all">
-                            <span className="text-emerald-400 font-bold select-none">$</span>
-                            <span className="whitespace-pre">{commandText}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              navigator.clipboard.writeText(commandText);
-                              const btn = e.currentTarget;
-                              const oldText = btn.textContent;
-                              btn.textContent = 'Copied!';
-                              setTimeout(() => btn.textContent = oldText, 1800);
-                            }}
-                            className="text-[10px] text-zinc-400 hover:text-white px-2 py-0.5 rounded border border-white/10 hover:bg-zinc-700/60 transition-colors ml-2 shrink-0 cursor-pointer select-none"
-                          >
-                            Copy
-                          </button>
-                        </div>
-                      )}
-
-                      {/* Execution Output Console */}
-                      {event.output ? (
-                        <div className="p-3 bg-zinc-950/30 max-h-72 min-h-[40px] overflow-y-auto overflow-x-auto scrollbar-thin select-all">
-                          {renderOutputLines(event.output)}
-                        </div>
-                      ) : !isCommand && event.content && event.content !== '{}' ? (
-                        <div className="p-3 bg-zinc-950/30 max-h-72 min-h-[40px] overflow-y-auto overflow-x-auto scrollbar-thin select-all text-[11px] leading-relaxed text-zinc-200 whitespace-pre">
-                          {(() => {
-                            try {
-                              return JSON.stringify(parsedPayload, null, 2);
-                            } catch {
-                              return event.content;
-                            }
-                          })()}
-                        </div>
-                      ) : event.status === 'running' ? (
-                        <div className="p-2.5 bg-zinc-950/30 text-[11px] text-zinc-400 flex items-center gap-2">
-                          <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse"></span>
-                          <span>Executing in background sandbox...</span>
-                        </div>
-                      ) : (
-                        <div className="p-2.5 bg-zinc-950/30 text-[10.5px] text-zinc-500 italic">
-                          Execution completed with no output.
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </details>
-            );
-        })}
-        </div>
-      )}
-    </div>
-  );
-}
 
 
 
@@ -702,7 +437,6 @@ function TerminalDashProgressBar({
   modelName,
   isAgentThinking,
 }: TerminalDashProgressBarProps) {
-  const TOTAL_DASHES = 26;
   const [percent, setPercent] = React.useState<number>(5);
   const percentRef = React.useRef<number>(5);
 
@@ -745,39 +479,31 @@ function TerminalDashProgressBar({
     return null;
   }
 
-  const filledCount = Math.max(1, Math.min(TOTAL_DASHES, Math.round((percent / 100) * TOTAL_DASHES)));
-  const unfilledCount = Math.max(0, TOTAL_DASHES - filledCount);
-  const filledDashes = '-'.repeat(filledCount);
-  const unfilledDashes = '-'.repeat(unfilledCount);
+  const tokenStatsLabel =
+    hasProgress && msg.promptProcessed !== undefined
+      ? `${msg.promptProcessed.toLocaleString()}/${msg.promptTokens!.toLocaleString()} tok · ${percent}%`
+      : `${percent}%`;
+  const subLabel =
+    msg.diffusionTotalSteps && msg.diffusionTotalSteps > 0
+      ? `Step ${msg.diffusionStep ?? 0}/${msg.diffusionTotalSteps} · ${msg.diffusionStage || 'Generating…'}`
+      : msg.diffusionStage || 'Prefilling prompt context…';
 
   return (
-    <div className="py-1 my-1 w-full font-mono text-[11px] leading-relaxed select-none">
-      {/* Line 1: Model Name (Bigger, pure white font) */}
-      <div className="text-white text-sm font-bold tracking-tight mb-1">
-        {modelName}
-      </div>
-
-      {/* Line 2: Horizontal Dash Progress Bar */}
-      <div className="flex items-center gap-x-1.5 font-mono text-[11px] leading-tight select-none">
-        <span className="tracking-tighter inline-flex items-center font-mono">
-          <span className="text-amber-400 font-bold">
-            {filledDashes}
-          </span>
-          <span className="text-zinc-700 font-medium">
-            {unfilledDashes}
-          </span>
-        </span>
-        <span className="text-amber-400 font-semibold">
-          ({percent}%)
-        </span>
-      </div>
-      {(msg.diffusionStage || (msg.diffusionTotalSteps && msg.diffusionTotalSteps > 0)) && (
-        <div className="text-[11px] text-zinc-400 mt-1 truncate">
-          {msg.diffusionTotalSteps && msg.diffusionTotalSteps > 0
-            ? `Step ${msg.diffusionStep ?? 0}/${msg.diffusionTotalSteps} · ${msg.diffusionStage || 'Generating...'}`
-            : msg.diffusionStage}
+    <div className="w-64 max-w-full py-1 my-0.5 space-y-1.5 select-none">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-zinc-300/80 animate-pulse shrink-0" />
+          <span className="text-xs font-medium text-zinc-300 truncate">{modelName}</span>
         </div>
-      )}
+        <span className="font-mono text-[11px] text-zinc-500 tabular-nums shrink-0">{tokenStatsLabel}</span>
+      </div>
+      <div className="w-full h-[2px] bg-white/[0.08] rounded-full overflow-hidden">
+        <div
+          className="h-full bg-zinc-300/75 rounded-full transition-all duration-150"
+          style={{ width: `${Math.min(100, Math.max(2, percent))}%` }}
+        />
+      </div>
+      <div className="text-[11px] font-mono text-zinc-500 truncate">{subLabel}</div>
     </div>
   );
 }
@@ -820,7 +546,15 @@ export function ChatScreen({
   activeDiffusionModality,
   availableLocalModels,
   currentContextTokens,
-  maxContextTokens
+  maxContextTokens,
+  reasoningCapabilities,
+  reasoningMode = 'auto',
+  reasoningEffort = 'auto',
+  onChangeReasoningMode,
+  onChangeReasoningEffort,
+  discoveredSkills = [],
+  selectedSkills = [],
+  setSelectedSkills,
 }: ChatScreenProps) {
   // Smart Scroll state
   const [autoScroll, setAutoScroll] = React.useState(true);
@@ -856,9 +590,139 @@ export function ChatScreen({
 
   const [isDraggingInput, setIsDraggingInput] = React.useState(false);
   const inputDragDepthRef = React.useRef(0);
-  const [expandedCompactions, setExpandedCompactions] = React.useState<Record<string, boolean>>({});
   const [showToolbox, setShowToolbox] = React.useState(false);
+  const [showReasoningPopover, setShowReasoningPopover] = React.useState(false);
+  const [linkMenu, setLinkMenu] = React.useState<{ url: string; x: number; y: number } | null>(null);
+  const handleSelectLink = (url: string, e: React.MouseEvent) => {
+    setLinkMenu({ url, x: e.clientX, y: e.clientY });
+  };
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const [atRange, setAtRange] = React.useState<{ start: number; end: number; query: string } | null>(null);
+  const [atItems, setAtItems] = React.useState<AtMentionCandidate[]>([]);
+  const [atLoading, setAtLoading] = React.useState(false);
+  const [atActiveIndex, setAtActiveIndex] = React.useState(0);
+  const atReqIdRef = React.useRef(0);
+  const [slashRange, setSlashRange] = React.useState<{ start: number; end: number; query: string } | null>(null);
+  const [slashActiveIndex, setSlashActiveIndex] = React.useState(0);
+
+  React.useEffect(() => {
+    const onWindowMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (data?.type === 'atMentionFilesResult' && data.requestId === atReqIdRef.current) {
+        setAtItems(Array.isArray(data.items) ? data.items : []);
+        setAtLoading(false);
+        setAtActiveIndex(0);
+      }
+    };
+    window.addEventListener('message', onWindowMessage);
+    return () => window.removeEventListener('message', onWindowMessage);
+  }, []);
+
+  const updateAtMentionFromInput = React.useCallback((nextVal: string, cursorPos: number) => {
+    const range = detectAtMentionQuery(nextVal, cursorPos);
+    setAtRange(range);
+    if (!range) {
+      setAtItems([]);
+      setAtLoading(false);
+      const nextSlash = detectSlashQuery(nextVal, cursorPos);
+      setSlashRange((prevSlash) => {
+        if (!prevSlash && nextSlash && vscodeApi) {
+          vscodeApi.postMessage({ command: 'refreshSkills' });
+        }
+        return nextSlash;
+      });
+      if (nextSlash) setSlashActiveIndex(0);
+      return;
+    }
+    setSlashRange(null);
+    setAtActiveIndex(0);
+    if (range.query && !/^(\/|~\/|[a-zA-Z]:[/\\])/.test(range.query)) {
+      setAtItems((prev) =>
+        prev
+          .filter((item) => item.source === 'workspace')
+          .map((item) => ({ item, score: scoreWorkspaceFuzzy(range.query, item.relativePath) }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .map((x) => x.item),
+      );
+    }
+    if (vscodeApi) {
+      const requestId = ++atReqIdRef.current;
+      setAtLoading(true);
+      vscodeApi.postMessage({ command: 'searchAtMentionFiles', requestId, query: range.query });
+    }
+  }, [vscodeApi]);
+
+  const slashOptions = React.useMemo(
+    () =>
+      slashRange
+        ? buildSlashOptions({
+            query: slashRange.query,
+            skills: discoveredSkills,
+          })
+        : [],
+    [slashRange, discoveredSkills],
+  );
+
+  const handleSelectSlashOption = React.useCallback((opt: SlashCommandOption) => {
+    if (!slashRange) return;
+    const { nextValue, nextCursor } = applySlashReplacement(inputValue, slashRange, '');
+    setInputValue(nextValue);
+    setSlashRange(null);
+
+    if (opt.kind === 'skill') {
+      setSelectedSkills?.((prev) => (prev.includes(opt.id) || prev.length >= 5 ? prev : [...prev, opt.id]));
+    } else if (opt.kind === 'action') {
+      if (opt.id === 'compact') onCompactContext?.();
+      if (opt.id === 'clear') onClearContext?.();
+    }
+
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }, [slashRange, inputValue, setInputValue, setSelectedSkills, onCompactContext, onClearContext]);
+
+  const handleSelectAtCandidate = React.useCallback((item: AtMentionCandidate) => {
+    if (!atRange) return;
+    if (item.isDirectory) {
+      const rawPath = item.source === 'computer' ? item.fullPath : item.relativePath;
+      const dirWithSlash = rawPath.endsWith('/') ? rawPath : `${rawPath}/`;
+      const { nextValue, nextCursor } = applyAtMentionReplacement(inputValue, atRange, `@${dirWithSlash}`);
+      setInputValue(nextValue);
+      updateAtMentionFromInput(nextValue, nextCursor);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+      return;
+    }
+
+    const filePath = item.fullPath || item.relativePath;
+    setSelectedContextFiles((prev) => {
+      if (prev.length >= 5 || prev.some((f) => f.path === filePath)) return prev;
+      return [...prev, { name: item.label, path: filePath, type: 'file' }];
+    });
+    const { nextValue, nextCursor } = applyAtMentionReplacement(inputValue, atRange, '');
+    setInputValue(nextValue);
+    setAtRange(null);
+    setAtItems([]);
+    setAtLoading(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }, [atRange, inputValue, setInputValue, setSelectedContextFiles, updateAtMentionFromInput]);
 
   const rawSelectedModel = (selectedModel || '').replace(/^(?:diffusion|video|local):/i, '');
   const matchedActiveModel = (availableLocalModels || []).find(m =>
@@ -1152,50 +1016,19 @@ export function ChatScreen({
       >
         <div className="max-w-4xl mx-auto w-full px-2 space-y-4">
         {messages.map((msg, idx) => {
-          if (msg.contextMarkerType === 'compacted' || msg.contextMarkerType === 'cleared') {
-            const isCompact = msg.contextMarkerType === 'compacted';
-            const isExpanded = Boolean(expandedCompactions[msg.id]);
-            const savedCount =
-              typeof msg.beforeTokens === 'number' && typeof msg.afterTokens === 'number'
-                ? Math.max(0, msg.beforeTokens - msg.afterTokens)
-                : 0;
+          if (msg.contextMarkerType === 'cleared') {
             return (
               <div key={msg.id} className="my-3 flex flex-col items-center">
                 <div className="w-full flex items-center gap-2 text-[10.5px] font-mono text-zinc-400">
                   <div className="flex-1 h-px bg-white/10" />
                   <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 px-3 py-1 rounded-full bg-white/5 border border-white/10">
-                    <span className={isCompact ? 'text-sky-400' : 'text-amber-400'}>
-                      {isCompact ? '⚡' : '🧹'}
-                    </span>
-                    <span className="text-zinc-300 font-semibold">
-                      {isCompact
-                        ? `Context Compacted${
-                            msg.beforeTokens && msg.afterTokens
-                              ? ` (~${msg.beforeTokens.toLocaleString()} → ~${msg.afterTokens.toLocaleString()} tokens${savedCount > 0 ? ` · -${savedCount.toLocaleString()} freed` : ''})`
-                              : ''
-                          }`
-                        : 'Context Cleared — Fresh KV Memory'}
-                    </span>
-                    {isCompact && msg.text && (
-                      <button
-                        type="button"
-                        onClick={() => setExpandedCompactions((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))}
-                        className="text-sky-400 hover:text-sky-300 underline underline-offset-2 ml-1 cursor-pointer"
-                      >
-                        {isExpanded ? 'Hide Brief' : 'View Brief'}
-                      </button>
-                    )}
+                    <svg className="w-3 h-3 text-zinc-300 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                    </svg>
+                    <span className="text-zinc-300 font-semibold">Context Cleared — Fresh KV Memory</span>
                   </div>
                   <div className="flex-1 h-px bg-white/10" />
                 </div>
-                {isCompact && isExpanded && msg.text && (
-                  <div className="mt-2 w-full max-w-2xl rounded-xl bg-[#161618] border border-white/10 p-3 text-xs text-zinc-300 font-sans leading-relaxed">
-                    <div className="whitespace-pre-wrap">{msg.text}</div>
-                    <div className="mt-2 pt-2 border-t border-white/5 text-[10px] font-mono text-zinc-500">
-                      Previous messages and their turn token counts stay visible above; only this brief and newer turns remain in active KV memory.
-                    </div>
-                  </div>
-                )}
               </div>
             );
           }
@@ -1226,7 +1059,7 @@ export function ChatScreen({
                   <div className="w-full max-w-md flex flex-col items-start gap-2.5 my-3 z-10 animate-in fade-in duration-200">
                     {activeMediaModel && (
                       <div className="flex items-center gap-2 text-zinc-200 text-xs font-medium tracking-wide">
-                        <span className="text-emerald-400 animate-pulse text-sm">✦</span>
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
                         <span className="truncate max-w-[320px]">{activeMediaModel}</span>
                       </div>
                     )}
@@ -1261,14 +1094,75 @@ export function ChatScreen({
                 />
               )}
 
-              {/* Task/Thinking Card: NEVER blocked, renders immediately as thoughts stream in */}
-              {msg.sender === 'agent' && !msg.isGeneratingImage && msg.timeline && msg.timeline.length > 0 && (
-                <TaskProgressCard msg={msg} />
-              )}
+              {/* Chronological Interleaved Timeline (Thought / Tool cards + raw-canvas Text segments) */}
+              {(() => {
+                const isCompactedMsg = msg.contextMarkerType === 'compacted';
+                const effectiveTimeline = isCompactedMsg && (!msg.timeline || msg.timeline.length === 0)
+                  ? (() => {
+                      const savedCount =
+                        typeof msg.beforeTokens === 'number' && typeof msg.afterTokens === 'number'
+                          ? Math.max(0, msg.beforeTokens - msg.afterTokens)
+                          : 0;
+                      const targetDisplay =
+                        msg.beforeTokens && msg.afterTokens
+                          ? `~${msg.beforeTokens.toLocaleString()} → ~${msg.afterTokens.toLocaleString()} tokens${savedCount > 0 ? ` (-${savedCount.toLocaleString()})` : ''}`
+                          : undefined;
+                      return [{
+                        id: `compact-${msg.id}`,
+                        type: 'tool' as const,
+                        toolName: 'compactContext',
+                        iconKind: 'compact' as const,
+                        status: 'success' as const,
+                        title: 'Compacted context',
+                        targetDisplay,
+                        output: msg.text || '',
+                      }];
+                    })()
+                  : msg.timeline;
+                const hasInterleavedText = Boolean(
+                  msg.sender === 'agent' &&
+                  !msg.isGeneratingImage &&
+                  effectiveTimeline?.some((e) => e.type === 'text' && String(e.content || '').trim().length > 0),
+                );
+                if (!hasInterleavedText) {
+                  return msg.sender === 'agent' && !msg.isGeneratingImage && effectiveTimeline && effectiveTimeline.length > 0 ? (
+                    <TaskProgressCard msg={{ ...msg, timeline: effectiveTimeline }} onSelectLink={handleSelectLink} />
+                  ) : null;
+                }
+                const blocks = partitionTimelineIntoBlocks(effectiveTimeline);
+                return (
+                  <div className="w-full space-y-2">
+                    {blocks.map((block, bIdx) =>
+                      block.kind === 'steps' ? (
+                        <TaskProgressCard
+                          key={`steps-${bIdx}`}
+                          msg={{ ...msg, timeline: block.items }}
+                          onSelectLink={handleSelectLink}
+                        />
+                      ) : (
+                        <div key={block.id} className="py-1 px-1 text-[15px] leading-[1.6] font-sans markdown-body select-text text-zinc-200">
+                          <TypewriterMarkdown
+                            content={block.content}
+                            chatEndRef={chatEndRef}
+                            disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1 || !block.isLastText)}
+                            vscodeApi={vscodeApi}
+                            onSelectLink={handleSelectLink}
+                          />
+                        </div>
+                      ),
+                    )}
+                  </div>
+                );
+              })()}
 
-              {/* Final Response Chat Bubble: Appears immediately when text begins streaming */}
+              {/* Final Response Chat Bubble (used for user messages, legacy timelines without 'text' items, or media/savedPath) */}
               {(() => {
                 const extMsg = msg as ExtendedChatMessage;
+                const hasInterleavedText = Boolean(
+                  msg.sender === 'agent' &&
+                  !msg.isGeneratingImage &&
+                  msg.timeline?.some((e) => e.type === 'text' && String(e.content || '').trim().length > 0),
+                );
                 const b64ImageFallback = extMsg.generatedMediaType !== 'video' && extMsg.generatedImageB64
                   ? `data:${extMsg.generatedMediaMime || 'image/png'};base64,${extMsg.generatedImageB64}`
                   : undefined;
@@ -1287,13 +1181,32 @@ export function ChatScreen({
                 const hasImageMedia = Boolean(imageSrc);
                 const savedPath = parsedMedia.resolvedSavedPath;
                 const savedBasename = savedPath ? (savedPath.split(/[\\/]/).pop() || savedPath) : '';
-                const bodyText = msg.sender === 'agent' ? parsedMedia.cleanedText : msg.text;
-                if (!(bodyText || (msg.images && msg.images.length > 0) || hasVideoMedia || hasImageMedia || savedPath)) return null;
+                const isCompactedOnly =
+                  msg.contextMarkerType === 'compacted' ||
+                  Boolean(msg.timeline?.some((e) => e.toolName === 'compactContext') && !msg.timeline?.some((e) => e.type === 'text'));
+                const bodyText = hasInterleavedText || isCompactedOnly ? '' : (msg.sender === 'agent' ? parsedMedia.cleanedText : msg.text);
+                const hasBubbleContent = Boolean(bodyText || (msg.images && msg.images.length > 0) || hasVideoMedia || hasImageMedia || savedPath);
+                const isLatestMsg = idx === messages.length - 1;
+                const isTurnFinished = isLatestMsg
+                  ? Boolean(!isAgentThinking && (msg.endTime || msg.isHistory))
+                  : Boolean(msg.endTime || msg.isHistory || !isAgentThinking);
+                const showAgentFooter =
+                  msg.sender === 'agent' &&
+                  isTurnFinished &&
+                  !isPrefilling &&
+                  !msg.isGeneratingImage &&
+                  !msg.isCommandApproval &&
+                  !msg.isFileApproval &&
+                  !msg.isPlanReview &&
+                  msg.contextMarkerType !== 'compacted' &&
+                  !isCompactedOnly;
+                if (!hasBubbleContent && !showAgentFooter) return null;
                 return (
               <div className="relative group/message w-full">
+                {hasBubbleContent && (
                 <div
                   className={`py-2 px-1 text-[15px] leading-[1.6] font-sans transition-all duration-150 markdown-body select-text ${msg.sender === 'user'
-                    ? 'bg-zinc-900/60 border border-zinc-800/60 rounded-2xl px-4 py-3 text-zinc-100 shadow-sm'
+                    ? 'bg-white/[0.04] border border-white/[0.06] rounded-2xl px-4 py-2.5 text-zinc-100'
                     : 'text-zinc-200 bg-transparent'
                     }`}
                 >
@@ -1354,16 +1267,32 @@ export function ChatScreen({
                       {msg.contextFiles.map((fileLabel, fileIdx) => (
                         <span
                           key={fileIdx}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[11px] font-mono text-zinc-300"
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/5 border border-white/10 text-[11px] font-mono text-zinc-300"
                         >
-                          <span>📄</span>
+                          <svg className="w-3 h-3 text-zinc-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
+                            <polyline points="14 2 14 8 20 8" />
+                          </svg>
                           <span className="truncate max-w-[220px]">{fileLabel}</span>
                         </span>
                       ))}
                     </div>
                   )}
+                  {msg.skills && msg.skills.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mb-2">
+                      {msg.skills.map((skillId, skillIdx) => (
+                        <span
+                          key={skillIdx}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/15 text-[11px] font-mono text-zinc-200"
+                        >
+                          <span className="text-zinc-400">/</span>
+                          <span>{skillId}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {bodyText && !msg.isCommandApproval && !msg.isFileApproval && !msg.isPlanReview && (msg.sender === 'agent' ? (
-                    <TypewriterMarkdown content={bodyText} chatEndRef={chatEndRef} disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1)} vscodeApi={vscodeApi} />
+                    <TypewriterMarkdown content={bodyText} chatEndRef={chatEndRef} disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1)} vscodeApi={vscodeApi} onSelectLink={handleSelectLink} />
                   ) : (
                     <div className="text-zinc-100 text-[15px] leading-[1.6]">
                       <ReactMarkdown
@@ -1372,8 +1301,9 @@ export function ChatScreen({
                         urlTransform={safeMarkdownUrlTransform}
                         components={{
                           p: ({ children }) => <p className="mb-2 last:mb-0 text-zinc-100 text-[15px] leading-[1.6] font-sans">{children}</p>,
+                          a: ({ href, children }) => renderSafeMarkdownLink(href, children, vscodeApi, handleSelectLink),
                           code: ({ inline, className, children, ...props }: React.ComponentPropsWithoutRef<'code'> & { inline?: boolean; node?: unknown }) => (
-                            <code className="bg-zinc-800/80 px-1.5 py-0.5 rounded border border-white/10 text-sky-300 font-mono text-[13px] font-medium" {...props}>
+                            <code className="bg-white/[0.06] px-1.5 py-0.5 rounded text-zinc-200 font-mono text-[12.5px] font-normal" {...props}>
                               {children}
                             </code>
                           )
@@ -1384,10 +1314,11 @@ export function ChatScreen({
                     </div>
                   ))}
                 </div>
+                )}
 
                 {/* Agent Token Metrics & Action Footer (Always visible) */}
-                {msg.sender === 'agent' ? (
-                  <div className="flex items-center justify-between gap-3 mt-2 pt-1.5 border-t border-white/5 select-none text-[10.5px] font-mono text-zinc-500">
+                {showAgentFooter ? (
+                  <div className="flex items-center justify-between gap-3 mt-2 pt-1.5 border-t border-white/[0.06] select-none text-[10.5px] font-mono text-zinc-500">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {msg.metrics?.total_tokens || (msg.metrics?.prompt_tokens && msg.metrics?.completion_tokens) ? (
                         <span className="truncate">
@@ -1395,13 +1326,20 @@ export function ChatScreen({
                           <span className="text-zinc-500 font-normal ml-1.5">
                             ({(msg.metrics.prompt_tokens || 0).toLocaleString()} in · {(msg.metrics.completion_tokens || 0).toLocaleString()} out)
                             {(() => {
-                              const tps = msg.metrics.completion_tps ?? msg.metrics.tps;
-                              if (tps === undefined || tps === null || isNaN(tps) || tps <= 0) return null;
-                              const formatted = tps < 10 ? tps.toFixed(1) : Math.round(tps);
-                              return ` · ${formatted} tps`;
+                              const formatTps = (v: number) => (v >= 10 ? Math.round(v) : v.toFixed(1));
+                              const outTps = msg.metrics?.completion_tps ?? msg.metrics?.tps;
+                              const prefillTps = msg.metrics?.prompt_tps;
+                              const parts: string[] = [];
+                              if (typeof outTps === 'number' && Number.isFinite(outTps) && outTps > 0) {
+                                parts.push(`${formatTps(outTps)} avg out tps`);
+                              }
+                              if (typeof prefillTps === 'number' && Number.isFinite(prefillTps) && prefillTps > 0) {
+                                parts.push(`${formatTps(prefillTps)} avg prefill tps`);
+                              }
+                              return parts.length > 0 ? ` · ${parts.join(' · ')}` : null;
                             })()}
                             {msg.autoCompaction && (
-                              <span className="ml-1.5 text-sky-400">
+                              <span className="ml-1.5 text-zinc-400">
                                 · compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()}→~{msg.autoCompaction.afterTokens.toLocaleString()}
                               </span>
                             )}
@@ -1411,13 +1349,13 @@ export function ChatScreen({
                         <span>
                           <span className="text-zinc-300 font-medium">{msg.promptTokens.toLocaleString()}</span> prompt tokens
                           {msg.autoCompaction && (
-                            <span className="ml-1.5 text-sky-400">
+                            <span className="ml-1.5 text-zinc-400">
                               · compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()}→~{msg.autoCompaction.afterTokens.toLocaleString()}
                             </span>
                           )}
                         </span>
                       ) : msg.autoCompaction ? (
-                        <span className="text-sky-400">
+                        <span className="text-zinc-400">
                           KV compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()} → ~{msg.autoCompaction.afterTokens.toLocaleString()}
                         </span>
                       ) : null}
@@ -1437,7 +1375,7 @@ export function ChatScreen({
                           btn.innerHTML = `<svg class="w-3.5 h-3.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
                           setTimeout(() => { btn.innerHTML = originalSvg; }, 1500);
                         }}
-                        className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800/60 transition-colors cursor-pointer"
+                        className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
                         title="Copy"
                       >
                         <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1455,7 +1393,7 @@ export function ChatScreen({
                               vscodeApi.postMessage({ command: 'rollbackToCheckpoint', checkpointId: msg.checkpoint.id });
                             }
                           }}
-                          className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800/60 transition-colors cursor-pointer"
+                          className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
                           title={`Rollback workspace to Checkpoint #${msg.checkpoint.stepNumber || msg.checkpoint.id.substring(0, 8)}`}
                         >
                           <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1474,7 +1412,7 @@ export function ChatScreen({
                               checkpointId: msg.checkpoint.id
                             });
                           }}
-                          className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-zinc-800/60 transition-colors cursor-pointer"
+                          className="p-1 rounded text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
                           title={`Branch conversation from Checkpoint #${msg.checkpoint.stepNumber || msg.checkpoint.id.substring(0, 8)}`}
                         >
                           <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1487,7 +1425,7 @@ export function ChatScreen({
                       )}
                     </div>
                   </div>
-                ) : (
+                ) : msg.sender === 'user' ? (
                   <div className="flex items-center justify-end gap-2 opacity-0 group-hover/message:opacity-100 transition-opacity duration-150 mt-1 select-none pr-1">
                     {msg.timestamp && (
                       <span className="text-[10px] text-zinc-500 font-mono">
@@ -1512,169 +1450,143 @@ export function ChatScreen({
                       </svg>
                     </button>
                   </div>
-                )}
+                ) : null}
               </div>
                 );
               })()}
 
-            {/* INLINE APPROVAL CARDS (GLASSMORPHIC & SOLID) */}
+            {/* INLINE APPROVAL CARDS */}
             {msg.isCommandApproval && (
-              <div className="mt-2 w-full backdrop-blur-xl bg-zinc-900/80 border border-white/10 p-3.5 rounded-xl shadow-2xl space-y-3 select-none transition-all duration-300">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 bg-zinc-800 border border-white/25 rounded-lg text-zinc-100 flex items-center justify-center shadow-md">
-                      <TerminalCommandIcon status="running" className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="text-[12.5px] font-semibold text-zinc-100 block leading-tight">
-                        Terminal Execution Request
-                      </span>
-                      <span className="text-[10px] text-zinc-400 font-mono">
-                        Host process requires approval
-                      </span>
-                    </div>
+              <div className="mt-2 w-full bg-white/[0.035] backdrop-blur-md border border-white/[0.1] p-3 rounded-xl space-y-2.5 select-none shadow-[0_4px_16px_rgba(0,0,0,0.2)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-zinc-100 min-w-0">
+                    <TerminalCommandIcon status="running" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                    <span className="text-xs font-medium text-zinc-100">Run command</span>
                   </div>
-                  <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-white/10">
-                    Review Required
-                  </span>
+                  <span className="text-[10.5px] text-zinc-400 shrink-0">Requires approval</span>
                 </div>
 
-                <div className="relative bg-zinc-950/90 p-3 rounded-lg border border-white/5 font-mono text-[11.5px] leading-relaxed text-zinc-100 select-all overflow-x-auto whitespace-pre max-h-28 scrollbar-thin">
-                  <span className="text-zinc-500 font-bold select-none mr-2">$</span>
+                <div className="bg-white/[0.03] px-2.5 py-2 rounded-lg border border-white/[0.07] font-mono text-[11.5px] leading-relaxed text-zinc-100 select-all whitespace-pre-wrap break-all max-h-36 overflow-y-auto scrollbar-thin">
+                  <span className="text-[#38bdf8] font-semibold select-none mr-1.5">$</span>
                   {msg.commandToApprove}
                 </div>
 
-                <div className="flex items-center gap-2 w-full pt-0.5">
+                <div className="flex items-center justify-end gap-2 pt-0.5">
                   <button
-                    aria-label="Approve command execution"
-                    onClick={() => handleApproveCommand(msg.approvalId!, true)}
-                    className="flex-1 py-2 px-3 bg-zinc-100 hover:bg-white text-zinc-900 font-semibold text-[12px] rounded-lg shadow-sm transition-all duration-150 active:scale-[0.98] flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="20 6 9 17 4 12"></polyline>
-                    </svg>
-                    Approve & Run
-                  </button>
-                  <button
+                    type="button"
                     aria-label="Reject command execution"
                     onClick={() => handleApproveCommand(msg.approvalId!, false)}
-                    className="py-2 px-3 bg-zinc-800/80 hover:bg-zinc-700/80 text-zinc-200 hover:text-white border border-white/10 text-[12px] font-medium rounded-lg transition-all duration-150 active:scale-[0.98] cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
                   >
                     Reject
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Approve command execution"
+                    onClick={() => handleApproveCommand(msg.approvalId!, true)}
+                    className="px-3.5 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white hover:bg-zinc-200 text-zinc-950 shadow-sm transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                      <polyline points="20 6 9 17 4 12"></polyline>
+                    </svg>
+                    Approve
                   </button>
                 </div>
               </div>
             )}
 
             {msg.isFileApproval && (
-              <div className="mt-2 w-full backdrop-blur-xl bg-zinc-900/80 border border-white/10 p-3.5 rounded-xl shadow-2xl space-y-3 select-none transition-all duration-300">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 bg-zinc-800 border border-white/25 rounded-lg text-zinc-100 flex items-center justify-center shadow-md">
-                      <CodeEditIcon status="running" className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="text-[12.5px] font-semibold text-zinc-100 block leading-tight">
-                        File Modification Request
-                      </span>
-                      <span className="text-[10px] text-zinc-400 font-mono capitalize">
-                        Action: {msg.fileChangeType}
-                      </span>
-                    </div>
+              <div className="mt-2 w-full bg-white/[0.035] backdrop-blur-md border border-white/[0.1] p-3 rounded-xl space-y-2.5 select-none shadow-[0_4px_16px_rgba(0,0,0,0.2)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-zinc-100 min-w-0">
+                    <CodeEditIcon status="running" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                    <span className="text-xs font-medium text-zinc-100 capitalize">
+                      {msg.fileChangeType || 'Edit'} file
+                    </span>
                   </div>
-                  <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-white/10">
-                    Pending Diff
-                  </span>
+                  <span className="text-[10.5px] text-zinc-400 shrink-0">Requires approval</span>
                 </div>
 
-                <div className="bg-zinc-950/90 p-2.5 rounded-lg border border-white/5 text-[11px] font-mono text-zinc-200 flex items-center gap-2">
-                  <span className="text-zinc-500">Path:</span>
-                  <span className="text-zinc-100 font-medium truncate">{msg.filePathToApprove}</span>
+                <div className="bg-white/[0.03] px-2.5 py-2 rounded-lg border border-white/[0.07] text-[11.5px] font-mono text-zinc-100 break-all">
+                  {msg.filePathToApprove}
                 </div>
 
                 {msg.fileDetailsToApprove && (
-                  <div className="bg-zinc-950/50 p-2.5 rounded-lg border border-white/5 text-[10.5px] text-zinc-300">
+                  <div className="text-[11px] text-zinc-300 leading-relaxed whitespace-pre-wrap break-words px-0.5">
                     {msg.fileDetailsToApprove}
                   </div>
                 )}
 
-                <button
-                  onClick={() => vscodeApi?.postMessage({ command: 'openSpeculativeDiff', filePath: msg.filePathToApprove })}
-                  className="w-full py-2 px-3 bg-zinc-800/60 hover:bg-zinc-800 text-zinc-200 hover:text-white border border-white/10 text-[11px] font-medium rounded-lg transition-all duration-150 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="18" y1="20" x2="18" y2="10"></line>
-                    <line x1="12" y1="20" x2="12" y2="4"></line>
-                    <line x1="6" y1="20" x2="6" y2="14"></line>
-                  </svg>
-                  View Native Diff Tab
-                </button>
-
-                <div className="flex items-center gap-2 w-full pt-0.5">
+                <div className="flex items-center justify-between gap-2 pt-0.5">
                   <button
-                    aria-label="Approve file edit"
-                    onClick={() => handleApproveFile(msg.approvalId!, true)}
-                    className="flex-1 py-2 px-3 bg-zinc-100 hover:bg-white text-zinc-900 font-semibold text-[12px] rounded-lg shadow-sm transition-all duration-150 active:scale-[0.98] flex items-center justify-center gap-1.5 cursor-pointer"
+                    type="button"
+                    onClick={() => vscodeApi?.postMessage({ command: 'openSpeculativeDiff', filePath: msg.filePathToApprove })}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#38bdf8] hover:text-sky-300 hover:bg-white/[0.06] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="20 6 9 17 4 12"></polyline>
-                    </svg>
-                    Approve Edit
+                    View diff
                   </button>
-                  <button
-                    aria-label="Reject file edit"
-                    onClick={() => handleApproveFile(msg.approvalId!, false)}
-                    className="py-2 px-3 bg-zinc-800/80 hover:bg-zinc-700/80 text-zinc-200 hover:text-white border border-white/10 text-[12px] font-medium rounded-lg transition-all duration-150 active:scale-[0.98] cursor-pointer"
-                  >
-                    Reject
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Reject file edit"
+                      onClick={() => handleApproveFile(msg.approvalId!, false)}
+                      className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Approve file edit"
+                      onClick={() => handleApproveFile(msg.approvalId!, true)}
+                      className="px-3.5 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white hover:bg-zinc-200 text-zinc-950 shadow-sm transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                        <polyline points="20 6 9 17 4 12"></polyline>
+                      </svg>
+                      Approve
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
 
             {msg.isPlanReview && (
-              <div className="mt-2 w-full backdrop-blur-xl bg-zinc-900/80 border border-white/10 p-3.5 rounded-xl shadow-2xl space-y-3 select-none transition-all duration-300">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-7 h-7 bg-zinc-800 border border-white/25 rounded-lg text-zinc-100 flex items-center justify-center shadow-md">
-                      <PlanIcon status="running" className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="text-[12.5px] font-semibold text-zinc-100 block leading-tight">
-                        Implementation Plan Review
-                      </span>
-                      <span className="text-[10px] text-zinc-400 font-mono">
-                        Generated plan opened in editor tab
-                      </span>
-                    </div>
+              <div className="mt-2 w-full bg-white/[0.035] backdrop-blur-md border border-white/[0.1] p-3 rounded-xl space-y-2.5 select-none shadow-[0_4px_16px_rgba(0,0,0,0.2)]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-zinc-100 min-w-0">
+                    <PlanIcon status="running" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                    <span className="text-xs font-medium text-zinc-100">Implementation plan</span>
                   </div>
-                  <span className="text-[10px] font-mono font-medium px-2 py-0.5 rounded bg-zinc-800 text-zinc-200 border border-white/10">
-                    Plan Ready
-                  </span>
+                  <span className="text-[10.5px] text-zinc-400 shrink-0">Ready for review</span>
                 </div>
 
-                <div className="flex items-center gap-2 w-full pt-1">
+                <div className="flex items-center justify-between gap-2 pt-0.5">
                   <button
+                    type="button"
                     aria-label="Review plan again"
                     onClick={() => vscodeApi?.postMessage({ command: 'reviewPlanAgain' })}
-                    className="py-2 px-3 bg-zinc-800/60 hover:bg-zinc-800 text-zinc-200 hover:text-white border border-white/10 text-[12px] font-medium rounded-lg transition-all duration-150 cursor-pointer"
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#38bdf8] hover:text-sky-300 hover:bg-white/[0.06] transition-colors cursor-pointer"
                   >
-                    View Plan
+                    View plan
                   </button>
-                  <button
-                    aria-label="Approve plan"
-                    onClick={() => handlePlanApproval?.(true)}
-                    className="flex-1 py-2 px-3 bg-zinc-100 hover:bg-white text-zinc-900 font-semibold text-[12px] rounded-lg shadow-sm transition-all duration-150 active:scale-[0.98] flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    Proceed
-                  </button>
-                  <button
-                    aria-label="Reject plan"
-                    onClick={() => handlePlanApproval?.(false)}
-                    className="py-2 px-3 bg-zinc-800/80 hover:bg-zinc-700/80 text-zinc-200 hover:text-white border border-white/10 text-[12px] font-medium rounded-lg transition-all duration-150 active:scale-[0.98] cursor-pointer"
-                  >
-                    Reject
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Reject plan"
+                      onClick={() => handlePlanApproval?.(false)}
+                      className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Approve plan"
+                      onClick={() => handlePlanApproval?.(true)}
+                      className="px-3.5 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white hover:bg-zinc-200 text-zinc-950 shadow-sm transition-colors cursor-pointer"
+                    >
+                      Proceed
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -1831,14 +1743,41 @@ export function ChatScreen({
           onDragOver={handleInputDragOver}
           onDragLeave={handleInputDragLeave}
           onDrop={handleDrop}
-          className={`bg-[#1a1a1c] border rounded-2xl p-2.5 flex flex-col shadow-md shrink-0 transition-all relative ${
+          className={`bg-white/[0.025] border rounded-2xl p-2.5 flex flex-col shrink-0 transition-all relative ${
             isDraggingInput
-              ? 'border-sky-400/70 ring-2 ring-sky-500/25 bg-[#1b222c]'
-              : 'border-white/10 focus-within:border-sky-500/40 focus-within:ring-1 focus-within:ring-sky-500/20'
+              ? 'border-white/40 ring-2 ring-white/15 bg-white/[0.04]'
+              : 'border-white/[0.08] focus-within:border-white/20 focus-within:ring-1 focus-within:ring-white/10'
           }`}
         >
+        <AtMentionPopover
+          open={Boolean(atRange)}
+          items={atItems}
+          activeIndex={atActiveIndex}
+          loading={atLoading}
+          query={atRange?.query || ''}
+          onSelect={handleSelectAtCandidate}
+          onHoverIndex={setAtActiveIndex}
+          onBrowseComputer={() => {
+            if (atRange) {
+              const { nextValue } = applyAtMentionReplacement(inputValue, atRange, '');
+              setInputValue(nextValue);
+            }
+            setAtRange(null);
+            setAtItems([]);
+            vscodeApi?.postMessage({ command: 'browseContextFiles' });
+          }}
+        />
+        <SlashCommandPopover
+          open={Boolean(slashRange && !atRange)}
+          options={slashOptions}
+          activeIndex={slashActiveIndex}
+          query={slashRange?.query || ''}
+          onSelect={handleSelectSlashOption}
+          onHoverIndex={setSlashActiveIndex}
+        />
+
         {isDraggingInput && (
-          <div className="pointer-events-none mb-1.5 flex items-center justify-center gap-1.5 py-1 px-2.5 rounded-lg bg-sky-500/10 border border-dashed border-sky-400/40 text-[11px] font-mono text-sky-300">
+          <div className="pointer-events-none mb-1.5 flex items-center justify-center gap-1.5 py-1 px-2.5 rounded-lg bg-white/5 border border-dashed border-white/25 text-[11px] font-mono text-zinc-200">
             <span>Drop file or editor tab to attach into prompt context</span>
           </div>
         )}
@@ -1851,7 +1790,7 @@ export function ChatScreen({
                 setAutoScroll(true);
                 chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
               }}
-              className="p-2 glass-btn rounded-full shadow-lg transition-all transform hover:scale-105 animate-fade-in"
+              className="w-7 h-7 flex items-center justify-center rounded-full bg-[#141416]/80 backdrop-blur-md border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.08] text-xs shadow-md transition-all animate-fade-in cursor-pointer"
             >
               ↓
             </button>
@@ -1863,17 +1802,35 @@ export function ChatScreen({
           <div className="absolute inset-0 bg-[#1a1a1c] z-10 rounded-2xl flex items-center justify-center border border-emerald-500/30 shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-200">
             <div className="absolute inset-0 bg-gradient-to-r from-transparent via-emerald-500/10 to-transparent -translate-x-full animate-[shimmer_1.5s_infinite]"></div>
             <p className="text-[10px] font-mono font-bold text-emerald-400 z-20 flex items-center gap-2">
-              <span className="animate-pulse">⚡</span> Pre-empting context queue...
+              <svg className="w-3 h-3 animate-pulse shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5}>
+                <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+              </svg>
+              <span>Pre-empting context queue...</span>
             </p>
           </div>
         )}
 
         <TextareaAutosize
+          ref={textareaRef}
           aria-label="Chat input"
           minRows={1}
           maxRows={8}
           value={inputValue}
-          onChange={(e) => setInputValue(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setInputValue(val);
+            updateAtMentionFromInput(val, e.target.selectionStart ?? val.length);
+          }}
+          onClick={(e) => {
+            const target = e.currentTarget;
+            updateAtMentionFromInput(target.value, target.selectionStart ?? target.value.length);
+          }}
+          onKeyUp={(e) => {
+            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+              const target = e.currentTarget;
+              updateAtMentionFromInput(target.value, target.selectionStart ?? target.value.length);
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -1881,6 +1838,55 @@ export function ChatScreen({
           }}
           onDrop={handleDrop}
           onKeyDown={(e) => {
+            if (atRange) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setAtActiveIndex((prev) => (atItems.length > 0 ? (prev + 1) % atItems.length : 0));
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setAtActiveIndex((prev) => (atItems.length > 0 ? (prev - 1 + atItems.length) % atItems.length : 0));
+                return;
+              }
+              if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                if (atItems.length > 0) {
+                  e.preventDefault();
+                  handleSelectAtCandidate(atItems[Math.min(atActiveIndex, atItems.length - 1)]);
+                  return;
+                }
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setAtRange(null);
+                setAtItems([]);
+                return;
+              }
+            }
+            if (slashRange && !atRange) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSlashActiveIndex((prev) => (slashOptions.length > 0 ? (prev + 1) % slashOptions.length : 0));
+                return;
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSlashActiveIndex((prev) => (slashOptions.length > 0 ? (prev - 1 + slashOptions.length) % slashOptions.length : 0));
+                return;
+              }
+              if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                if (slashOptions.length > 0) {
+                  e.preventDefault();
+                  handleSelectSlashOption(slashOptions[Math.min(slashActiveIndex, slashOptions.length - 1)]);
+                  return;
+                }
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setSlashRange(null);
+                return;
+              }
+            }
             const isCtrl = e.ctrlKey || e.metaKey;
             if (isCtrl && e.key) {
               const k = e.key.toLowerCase();
@@ -1932,15 +1938,36 @@ export function ChatScreen({
           style={{ boxShadow: 'none' }}
         />
 
-        {selectedContextFiles.length > 0 && (
+        {(selectedContextFiles.length > 0 || selectedSkills.length > 0) && (
           <div className="flex flex-wrap gap-1.5 px-2 pb-2">
+            {selectedSkills.map((skillId, idx) => (
+              <div
+                key={`skill-${skillId}-${idx}`}
+                title={`Tagged skill: /${skillId}`}
+                className="inline-flex items-center gap-1.5 bg-zinc-900/90 border border-white/15 hover:border-white/30 py-0.5 px-2 rounded-lg font-mono text-[11px] text-zinc-100 transition-colors"
+              >
+                <span className="text-zinc-400">/</span>
+                <span className="truncate max-w-[200px]">{skillId}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove /${skillId} skill tag`}
+                  onClick={() => setSelectedSkills?.((prev) => prev.filter((_, i) => i !== idx))}
+                  className="text-zinc-500 hover:text-zinc-200 font-bold ml-0.5 cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
             {selectedContextFiles.map((file, idx) => (
               <div
                 key={`${file.path || file.name}-${idx}`}
                 title={file.path || file.name}
-                className="inline-flex items-center gap-1.5 bg-zinc-900/90 border border-white/10 hover:border-sky-500/30 py-0.5 px-2 rounded-lg font-mono text-[11px] text-zinc-200 transition-colors"
+                className="inline-flex items-center gap-1.5 bg-zinc-900/90 border border-white/10 hover:border-white/25 py-0.5 px-2 rounded-lg font-mono text-[11px] text-zinc-200 transition-colors"
               >
-                <span className="text-sky-400">📄</span>
+                <svg className="w-3 h-3 text-zinc-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
                 <span className="truncate max-w-[200px]">{file.name}</span>
                 <button
                   type="button"
@@ -1989,7 +2016,7 @@ export function ChatScreen({
             <div className="relative shrink-0">
               <button
                 onClick={() => setShowToolbox(!showToolbox)}
-                className={`w-7 h-7 flex items-center justify-center bg-white/5 hover:bg-white/10 border border-white/10 rounded-full transition-colors focus:outline-none ${showToolbox ? 'bg-white/20 text-white' : 'text-zinc-400 hover:text-white'}`}
+                className={`w-6 h-6 flex items-center justify-center rounded-md transition-colors focus:outline-none cursor-pointer ${showToolbox ? 'bg-white/[0.08] text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'}`}
                 title="Add Context"
                 aria-label="Add Context"
               >
@@ -2000,7 +2027,7 @@ export function ChatScreen({
               {showToolbox && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setShowToolbox(false)}></div>
-                  <div className="absolute bottom-full left-0 mb-2 w-48 glass-panel-dark rounded-xl shadow-2xl z-50 flex flex-col py-1 overflow-hidden animate-in fade-in slide-in-from-bottom-2">
+                  <div className="absolute bottom-full left-0 mb-2 w-44 bg-[#141416]/80 backdrop-blur-md border border-white/[0.08] rounded-xl p-1 shadow-xl z-50 flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-2">
                     <button
                       onClick={() => {
                         if (!isVisionSupported) {
@@ -2022,8 +2049,16 @@ export function ChatScreen({
                     <button
                       onClick={() => {
                         setShowToolbox(false);
-                        setInputValue(inputValue + (inputValue.length > 0 && !inputValue.endsWith(' ') ? ' @' : '@'));
-                        document.querySelector('textarea')?.focus();
+                        const nextVal = inputValue + (inputValue.length > 0 && !inputValue.endsWith(' ') ? ' @' : '@');
+                        setInputValue(nextVal);
+                        updateAtMentionFromInput(nextVal, nextVal.length);
+                        requestAnimationFrame(() => {
+                          const el = textareaRef.current;
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(nextVal.length, nextVal.length);
+                          }
+                        });
                       }}
                       className="flex items-center gap-2 px-3 py-2 text-xs text-zinc-200 hover:bg-white/10 hover:text-white transition-colors text-left"
                     >
@@ -2031,6 +2066,25 @@ export function ChatScreen({
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
                       </span>
                       <span>Search File (@)</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowToolbox(false);
+                        const nextVal = inputValue + (inputValue.length > 0 && !inputValue.endsWith(' ') ? ' /' : '/');
+                        setInputValue(nextVal);
+                        updateAtMentionFromInput(nextVal, nextVal.length);
+                        requestAnimationFrame(() => {
+                          const el = textareaRef.current;
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(nextVal.length, nextVal.length);
+                          }
+                        });
+                      }}
+                      className="flex items-center gap-2 px-3 py-2 text-xs text-zinc-200 hover:bg-white/10 hover:text-white transition-colors text-left"
+                    >
+                      <span className="w-3.5 text-center font-mono text-xs text-zinc-300">/</span>
+                      <span>Tag Skill (/)</span>
                     </button>
                   </div>
                 </>
@@ -2042,7 +2096,7 @@ export function ChatScreen({
               onClick={() => {
                 if (vscodeApi) vscodeApi.postMessage({ command: 'toggleInspector' });
               }}
-              className={`w-7 h-7 shrink-0 flex items-center justify-center rounded-full transition-colors focus:outline-none ${inspectorActive ? 'bg-sky-500/20 text-sky-300 border border-sky-400/30' : 'bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-400 hover:text-white'}`}
+              className={`w-6 h-6 shrink-0 flex items-center justify-center rounded-md transition-colors focus:outline-none cursor-pointer ${inspectorActive ? 'bg-white/[0.10] text-white' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'}`}
               title={inspectorActive ? "Deactivate Inspector" : "Inspect UI Element"}
               aria-label="Inspect UI Element"
             >
@@ -2053,7 +2107,7 @@ export function ChatScreen({
             <div className="group flex items-center min-w-[96px] max-w-[135px] min-[440px]:max-w-[180px] flex-1 min-[410px]:flex-initial">
               <div
                 data-model-selector-trigger="true"
-                className="flex items-center gap-1.5 min-[360px]:gap-2 px-2 min-[360px]:px-2.5 py-1 bg-white/5 hover:bg-white/10 border border-white/10 rounded-full cursor-pointer transition-all active:scale-95 min-w-0 max-w-full"
+                className="flex items-center gap-1.5 px-1.5 py-1 rounded-md hover:bg-white/[0.06] cursor-pointer transition-colors min-w-0 max-w-full"
                 onClick={() => {
                   const nextState = !modelDropdownOpen;
                   setModelDropdownOpen(nextState);
@@ -2063,12 +2117,12 @@ export function ChatScreen({
                   }
                 }}
               >
-                <div className={`w-2 h-2 shrink-0 rounded-full ${
+                <div className={`w-1.5 h-1.5 shrink-0 rounded-full ${
                   isDiffusion
-                    ? (activeDiffusionModel ? 'bg-cyan-400 animate-pulse shadow-sm shadow-cyan-400/50' : 'bg-zinc-600')
+                    ? (activeDiffusionModel ? 'bg-emerald-500' : 'bg-zinc-600')
                     : (activeLocalModel ? 'bg-emerald-500' : 'bg-zinc-600')
                 }`}></div>
-                <span className={`text-[11px] font-semibold tracking-wide uppercase truncate min-w-0 ${
+                <span className={`text-[11px] font-medium truncate min-w-0 ${
                   isDiffusion
                     ? (activeDiffusionModel ? 'text-zinc-100' : 'text-zinc-400')
                     : (activeLocalModel ? 'text-zinc-100' : 'text-zinc-400')
@@ -2112,19 +2166,32 @@ export function ChatScreen({
               );
             })()}
 
+            {/* Reasoning Mode & Effort Quick Toggle (only shown for models that support thinking/effort) */}
+            {!isDiffusion && reasoningCapabilities?.supported && (
+              <ReasoningPopover
+                open={showReasoningPopover}
+                onToggle={() => {
+                  setShowReasoningPopover((prev) => !prev);
+                  setShowQuotaPopover(false);
+                  setModelDropdownOpen(false);
+                  setPlanDropdownOpen(false);
+                }}
+                onClose={() => setShowReasoningPopover(false)}
+                capabilities={reasoningCapabilities}
+                reasoningMode={reasoningMode}
+                reasoningEffort={reasoningEffort}
+                onChangeMode={(m) => onChangeReasoningMode?.(m)}
+                onChangeEffort={(e) => onChangeReasoningEffort?.(e)}
+              />
+            )}
+
             {/* 3-Level Planning Mode Selector */}
             <div className="min-[360px]:relative shrink-0">
               <button
                 type="button"
                 aria-label="Planning Mode Selector"
                 onClick={() => setPlanDropdownOpen(prev => !prev)}
-                className={`flex items-center gap-1 min-[360px]:gap-1.5 px-2 min-[360px]:px-2.5 py-1 rounded-full text-[11px] font-medium transition-all cursor-pointer border ${
-                  planLevel === 'strict'
-                    ? 'bg-zinc-800/80 text-zinc-200 border-zinc-700 shadow-sm'
-                    : planLevel === 'none'
-                    ? 'bg-zinc-800/80 text-zinc-200 border-zinc-700 shadow-sm'
-                    : 'bg-zinc-800/80 text-zinc-200 border-zinc-700 shadow-sm'
-                }`}
+                className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
                 title="Select Planning Mode"
               >
                 {planLevel === 'strict' ? (
@@ -2141,7 +2208,7 @@ export function ChatScreen({
               {planDropdownOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setPlanDropdownOpen(false)} />
-                  <div className="absolute left-0 right-0 min-[360px]:left-auto min-[360px]:right-0 min-[360px]:w-56 bottom-full mb-2 bg-[#121217]/95 backdrop-blur-xl border border-white/10 rounded-xl shadow-2xl p-1 z-50 animate-in zoom-in-95 duration-150 font-sans">
+                  <div className="absolute left-0 right-0 min-[360px]:left-auto min-[360px]:right-0 min-[360px]:w-56 bottom-full mb-2 bg-[#141416]/80 backdrop-blur-md border border-white/[0.08] rounded-xl shadow-xl p-1 z-50 animate-in zoom-in-95 duration-150 font-sans">
                     <button
                       type="button"
                       onClick={() => {
@@ -2237,8 +2304,8 @@ export function ChatScreen({
             <button
               aria-label="Submit message"
               onClick={() => handleSendMessage()}
-              className="w-8 h-8 flex items-center justify-center shrink-0 rounded-full transition-all bg-sky-500 hover:bg-sky-400 text-white disabled:opacity-25 disabled:hover:bg-sky-500 shadow-sm"
-              disabled={!inputValue.trim() && (!attachedImages || attachedImages.length === 0) && selectedContextFiles.length === 0}
+              className="w-8 h-8 flex items-center justify-center shrink-0 rounded-full transition-all bg-white hover:bg-zinc-200 text-zinc-950 disabled:opacity-25 disabled:hover:bg-white shadow-sm cursor-pointer"
+              disabled={!inputValue.trim() && (!attachedImages || attachedImages.length === 0) && selectedContextFiles.length === 0 && selectedSkills.length === 0}
             >
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
             </button>
@@ -2259,6 +2326,12 @@ export function ChatScreen({
       </div>
       </div>
 
+      <LinkChoicePopover
+        linkMenu={linkMenu}
+        onClose={() => setLinkMenu(null)}
+        onOpenInternal={(url) => vscodeApi?.postMessage({ command: 'openBrowserPreview', url })}
+        onOpenExternal={(url) => vscodeApi?.postMessage({ command: 'openUrl', url })}
+      />
     </div>
   );
 }

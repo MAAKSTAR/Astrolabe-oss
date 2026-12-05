@@ -26,6 +26,8 @@ pub struct InferenceEngine {
     pub n_ubatch: u32,
     pub flash_attn: bool,
     pub no_kv_offload: bool,
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
     backend: Arc<LlamaBackend>,
     model: Arc<LlamaModel>,
 }
@@ -73,6 +75,8 @@ pub struct EngineConfig {
     pub use_mmap: bool,
     pub flash_attn: bool,
     pub no_kv_offload: bool,
+    pub cache_type_k: Option<String>,
+    pub cache_type_v: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -91,11 +95,11 @@ impl Default for EngineConfig {
             use_mmap: true,
             flash_attn: true,
             no_kv_offload: false,
+            cache_type_k: None,
+            cache_type_v: None,
         }
     }
 }
-
-
 
 impl InferenceEngine {
     /// Load a .gguf model from disk into GPU/CPU memory.
@@ -122,15 +126,13 @@ impl InferenceEngine {
         // Initialize the llama.cpp backend (CUDA/Vulkan/Metal drivers)
         let backend = LlamaBackend::init()
             .map_err(|e| format!("Failed to initialize llama.cpp backend: {}", e))?;
-
         // Log system info (CPU features, GPU support, etc.)
         let sys_info = llama_cpp_4::print_system_info();
         tracing::info!("   llama.cpp system info: {}", sys_info);
         tracing::info!("   GPU offload supported: {}", llama_cpp_4::supports_gpu_offload());
-
         // Configure model params with GPU offloading
-        let gpu_layers = if config.n_gpu_layers < 0 {
-            // -1 means offload all layers — use a very large number
+        let gpu_layers = if config.n_gpu_layers < 0 || config.n_gpu_layers >= 999 {
+            // -1 or >=999 means offload all layers — use a very large number
             999u32
         } else {
             config.n_gpu_layers as u32
@@ -155,6 +157,8 @@ impl InferenceEngine {
             n_ubatch: config.n_ubatch,
             flash_attn: config.flash_attn,
             no_kv_offload: config.no_kv_offload,
+            cache_type_k: config.cache_type_k,
+            cache_type_v: config.cache_type_v,
             backend: Arc::new(backend),
             model: Arc::new(model),
         })
@@ -181,6 +185,8 @@ impl InferenceEngine {
         let n_batch = if self.n_batch > 0 { self.n_batch } else { 2048 };
         let n_ubatch = if self.n_ubatch > 0 { self.n_ubatch } else { n_batch };
         let flash_attn = self.flash_attn;
+        let cache_type_k = self.cache_type_k.clone();
+        let cache_type_v = self.cache_type_v.clone();
         let prompt = prompt.to_string();
 
         // Detect physical CPU cores for SIMD acceleration (e.g. 6 cores)
@@ -203,7 +209,7 @@ impl InferenceEngine {
             };
 
             // Create context with multi-threaded hardware configuration & Flash Attention
-            let ctx_params = LlamaContextParams::default()
+            let mut ctx_params = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(ctx_size))
                 .with_n_threads(num_threads)
                 .with_n_threads_batch(num_threads)
@@ -211,6 +217,21 @@ impl InferenceEngine {
                 .with_n_ubatch(n_ubatch)
                 .with_flash_attn_type(flash_mode)
                 .with_attention_type(LlamaAttentionType::Causal);
+
+            if let Some(ref k) = cache_type_k {
+                match k.to_lowercase().as_str() {
+                    "q8_0" => ctx_params = ctx_params.with_cache_type_k(llama_cpp_4::quantize::GgmlType::Q8_0),
+                    "q4_0" => ctx_params = ctx_params.with_cache_type_k(llama_cpp_4::quantize::GgmlType::Q4_0),
+                    _ => {}
+                }
+            }
+            if let Some(ref v) = cache_type_v {
+                match v.to_lowercase().as_str() {
+                    "q8_0" => ctx_params = ctx_params.with_cache_type_v(llama_cpp_4::quantize::GgmlType::Q8_0),
+                    "q4_0" => ctx_params = ctx_params.with_cache_type_v(llama_cpp_4::quantize::GgmlType::Q4_0),
+                    _ => {}
+                }
+            }
 
             let mut ctx = match model.new_context(&backend, ctx_params) {
                 Ok(ctx) => ctx,

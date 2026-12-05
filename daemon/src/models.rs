@@ -43,62 +43,41 @@ pub fn normalize_component_role(raw: &str) -> Option<&'static str> {
         "encoder" | "encoders" | "text_encoder" | "text_encoders" | "clip" | "t5" => Some("encoders"),
         "mmproj" | "projector" | "vision_projector" => Some("mmproj"),
         "lora" | "loras" => Some("loras"),
+        "ple" | "engram" | "engrams" => Some("ple"),
         _ => None,
     }
 }
 
 fn is_explicit_llm_arch(arch_lower: &str) -> bool {
-    matches!(
-        arch_lower,
-        "llama"
-            | "llama2"
-            | "llama3"
-            | "llama4"
-            | "qwen"
-            | "qwen2"
-            | "qwen2vl"
-            | "qwen2_vl"
-            | "qwen2_5_vl"
-            | "qwen2moe"
-            | "qwen3"
-            | "qwen35"
-            | "qwen35moe"
-            | "qwen3vl"
-            | "qwen3moe"
-            | "gemma"
-            | "gemma2"
-            | "gemma3"
-            | "gemma3n"
-            | "deepseek"
-            | "deepseek2"
-            | "mistral"
-            | "mixtral"
-            | "phi2"
-            | "phi3"
-            | "phi4"
-            | "refact"
-            | "spark2_5"
-            | "spark2_6"
-            | "xing4_0"
-            | "starcoder"
-            | "starcoder2"
-            | "command-r"
-            | "cohere2"
-            | "olmo"
-            | "olmo2"
-            | "granite"
-            | "internlm2"
-            | "yi"
-            | "baichuan"
-            | "falcon"
-            | "gpt2"
-            | "gptneox"
-            | "mpt"
-            | "bloom"
-            | "smollm3"
-            | "seed_oss"
-            | "lfm2"
-    )
+    arch_lower.starts_with("lfm")
+        || arch_lower.starts_with("qwen")
+        || arch_lower.starts_with("llama")
+        || arch_lower.starts_with("gemma")
+        || arch_lower.starts_with("deepseek")
+        || arch_lower.starts_with("mistral")
+        || arch_lower.starts_with("phi")
+        || arch_lower.starts_with("star")
+        || arch_lower.starts_with("cohere")
+        || arch_lower.starts_with("olmo")
+        || matches!(
+            arch_lower,
+            "refact"
+                | "spark2_5"
+                | "spark2_6"
+                | "xing4_0"
+                | "command-r"
+                | "granite"
+                | "internlm2"
+                | "yi"
+                | "baichuan"
+                | "falcon"
+                | "gpt2"
+                | "gptneox"
+                | "mpt"
+                | "bloom"
+                | "smollm3"
+                | "seed_oss"
+        )
 }
 
 pub fn infer_component_role(name_or_path: &str, arch: &str) -> &'static str {
@@ -109,6 +88,15 @@ pub fn infer_component_role(name_or_path: &str, arch: &str) -> &'static str {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| lower.clone());
 
+    if fname.ends_with(".gguf_file")
+        || fname.contains("engram")
+        || lower.contains("/engram/")
+        || lower.contains("\\engram\\")
+        || lower.contains("/ple/")
+        || lower.contains("\\ple\\")
+    {
+        return "ple";
+    }
     if fname.contains("mmproj") || lower.contains("/mmproj/") || lower.contains("\\mmproj\\") {
         return "mmproj";
     }
@@ -179,6 +167,11 @@ fn has_component_marker(name_or_path: &str, arch: &str) -> bool {
         || fname.contains("text_encoder")
         || fname.contains("text-encoder")
         || fname.contains("encoder")
+        || fname.ends_with(".gguf_file")
+        || lower.contains("/engram/")
+        || lower.contains("\\engram\\")
+        || lower.contains("/ple/")
+        || lower.contains("\\ple\\")
         || fname.contains("lora")
         || lower.contains("/components/")
         || lower.contains("\\components\\")
@@ -268,7 +261,11 @@ pub struct LocalModel {
     pub total_layers: Option<u32>,
     pub architecture: String,
     pub quantization: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
     pub model_family: ModelFamily,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_capabilities: Option<crate::reasoning::ReasoningCapabilities>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -408,7 +405,7 @@ pub struct RepoFile {
 }
 
 pub async fn fetch_repo_tree(repo_id: &str) -> Result<Vec<RepoFile>, String> {
-    let url = format!("https://huggingface.co/api/models/{}/tree/main", repo_id);
+    let url = format!("https://huggingface.co/api/models/{}/tree/main?recursive=true", repo_id);
     let client = reqwest::Client::builder()
         .user_agent("Astrolabe-IDE/1.0 (Linux; x86_64)")
         .build()
@@ -430,7 +427,10 @@ pub async fn fetch_repo_tree(repo_id: &str) -> Result<Vec<RepoFile>, String> {
         .map_err(|e| format!("Failed to parse tree JSON: {}", e))?;
         
     let gguf_files = files.into_iter()
-        .filter(|f| f.file_type == "file" && f.path.ends_with(".gguf"))
+        .filter(|f| {
+            let lower = f.path.to_ascii_lowercase();
+            f.file_type == "file" && (lower.ends_with(".gguf") || lower.ends_with(".gguf_file"))
+        })
         .collect();
         
     Ok(gguf_files)
@@ -445,6 +445,7 @@ pub struct GgufMeta {
     pub general_type: Option<String>,
     pub general_name: Option<String>,
     pub model_family: ModelFamily,
+    pub reasoning_capabilities: Option<crate::reasoning::ReasoningCapabilities>,
 }
 
 fn gguf_file_type_name(ft: u32) -> Option<&'static str> {
@@ -582,6 +583,7 @@ pub fn inspect_gguf_metadata(path: &Path) -> GgufMeta {
         general_type: None,
         general_name: None,
         model_family: initial_family,
+        reasoning_capabilities: None,
     };
 
     let file = match File::open(path) {
@@ -612,6 +614,7 @@ pub fn inspect_gguf_metadata(path: &Path) -> GgufMeta {
     let mut block_cnt: Option<u32> = None;
     let mut file_type_num: Option<u32> = None;
     let mut quant_name = String::new();
+    let mut chat_template: Option<String> = None;
     let mut kv_parsed_ok = true;
 
     for _ in 0..kv_count.min(10000) {
@@ -655,13 +658,16 @@ pub fn inspect_gguf_metadata(path: &Path) -> GgufMeta {
                 if reader.read_exact(&mut u64_buf).is_err() { kv_parsed_ok = false; break; }
                 let slen = u64::from_le_bytes(u64_buf);
                 if slen > 16 * 1024 * 1024 { kv_parsed_ok = false; break; }
-                if is_tokenizer || slen > 4096 {
+                let is_chat_template = key == "tokenizer.chat_template";
+                if (is_tokenizer && !is_chat_template) || (is_chat_template && slen > 262_144) || (!is_chat_template && slen > 4096) {
                     if reader.seek_relative(slen as i64).is_err() { kv_parsed_ok = false; break; }
                 } else {
                     let mut sbuf = vec![0u8; slen as usize];
                     if reader.read_exact(&mut sbuf).is_err() { kv_parsed_ok = false; break; }
                     let sval = String::from_utf8_lossy(&sbuf).to_string();
-                    if key == "general.architecture" {
+                    if is_chat_template {
+                        chat_template = Some(sval);
+                    } else if key == "general.architecture" {
                         arch = sval;
                     } else if key == "general.file_type_name" {
                         quant_name = sval;
@@ -787,6 +793,14 @@ pub fn inspect_gguf_metadata(path: &Path) -> GgufMeta {
     }
 
     meta.model_family = determine_model_family(&meta.architecture, &file_str);
+    if matches!(meta.model_family, ModelFamily::TextLlm) {
+        let label = meta.general_name.as_deref().unwrap_or(&file_str);
+        meta.reasoning_capabilities = Some(crate::reasoning::detect_gguf_reasoning_capabilities(
+            chat_template.as_deref(),
+            &meta.architecture,
+            &format!("{} {}", file_str, label),
+        ));
+    }
     meta
 }
 
@@ -805,6 +819,7 @@ pub fn inspect_safetensors_metadata(path: &Path) -> GgufMeta {
         general_type: None,
         general_name: None,
         model_family: ModelFamily::DiffusionFlow,
+        reasoning_capabilities: None,
     };
 
     let mut header_json: Option<serde_json::Map<String, serde_json::Value>> = None;
@@ -878,11 +893,20 @@ pub fn inspect_safetensors_metadata(path: &Path) -> GgufMeta {
         .or_else(|| extract_quant_from_name(&file_str))
         .unwrap_or_else(|| "SafeTensors".to_string());
     meta.model_family = determine_model_family(&meta.architecture, &file_str);
+    if matches!(meta.model_family, ModelFamily::TextLlm) {
+        let label = meta.general_name.as_deref().unwrap_or(&file_str);
+        meta.reasoning_capabilities = Some(crate::reasoning::detect_gguf_reasoning_capabilities(
+            None,
+            &meta.architecture,
+            &format!("{} {}", file_str, label),
+        ));
+    }
     meta
 }
 
 fn extract_quant_from_name(name: &str) -> Option<String> {
     let parts = [
+        "PTQ1_0", "PQ2_0",
         "Q2_K_S", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q3_K",
         "Q4_K_M", "Q4_K_S", "Q4_K", "Q4_0", "Q4_1",
         "Q5_K_M", "Q5_K_S", "Q5_K", "Q5_0", "Q5_1",
@@ -923,6 +947,17 @@ fn get_cached_model_metadata(path: &Path, size: u64, mtime: std::time::SystemTim
         guard.insert(path.to_path_buf(), (size, mtime, meta.clone()));
     }
     meta
+}
+
+pub fn get_cached_reasoning_capabilities(path: &Path) -> Option<crate::reasoning::ReasoningCapabilities> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if ext == "gguf" {
+        if let Ok(stat) = std::fs::metadata(path) {
+            let mtime = stat.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            return get_cached_model_metadata(path, stat.len(), mtime).reasoning_capabilities;
+        }
+    }
+    None
 }
 
 fn has_video_marker(lower: &str, arch_lower: &str) -> bool {
@@ -1051,6 +1086,10 @@ pub fn classify_model_entry(
         }
     }
 
+    if name_l.ends_with(".gguf_file") {
+        return ("component".to_string(), Some("ple".to_string()), ModelFamily::PipelineComponent);
+    }
+
     if meta.general_type.as_deref() == Some("mmproj") {
         return ("component".to_string(), Some("mmproj".to_string()), ModelFamily::PipelineComponent);
     }
@@ -1099,8 +1138,12 @@ pub fn find_gguf_files_recursive(
                 continue;
             }
             if path.is_dir() {
+                if let Some(hf_model) = crate::models_hf::detect_hf_model_directory(root, &path, manifest) {
+                    models.push(hf_model);
+                    continue;
+                }
                 find_gguf_files_recursive(root, &path, models, manifest, depth + 1);
-            } else if path.extension().map(|e| e == "gguf" || e == "safetensors" || e == "sft").unwrap_or(false) {
+            } else if path.extension().map(|e| e == "gguf" || e == "gguf_file" || e == "safetensors" || e == "sft").unwrap_or(false) {
                 // Incomplete download guard: if an aria2 control file exists, or incomplete extension, skip!
                 let aria2_companion = PathBuf::from(format!("{}.aria2", path.display()));
                 if aria2_companion.exists() || fname.ends_with(".part") || fname.ends_with(".tmp") || fname.ends_with(".crdownload") {
@@ -1124,6 +1167,14 @@ pub fn find_gguf_files_recursive(
                     let (modality, component_role, model_family) =
                         classify_model_entry(&rel_path, &parsed_meta, manifest_rec);
 
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                    let fmt = if ext == "gguf" {
+                        "gguf"
+                    } else if ext == "gguf_file" {
+                        "gguf_file"
+                    } else {
+                        "safetensors"
+                    };
                     models.push(LocalModel {
                         name: file_name_str,
                         path: path.to_string_lossy().to_string(),
@@ -1136,7 +1187,9 @@ pub fn find_gguf_files_recursive(
                         total_layers: parsed_meta.total_layers,
                         architecture: parsed_meta.architecture,
                         quantization: parsed_meta.quantization,
+                        format: Some(fmt.to_string()),
                         model_family,
+                        reasoning_capabilities: parsed_meta.reasoning_capabilities,
                     });
                 }
             }
@@ -1154,8 +1207,7 @@ pub fn list_local_models(models_dir: &str) -> Vec<LocalModel> {
     let mut models = Vec::new();
     find_gguf_files_recursive(dir, dir, &mut models, &manifest, 0);
 
-    models.sort_by(|a, b| a.name.cmp(&b.name));
-    models
+    crate::models_splits::group_split_gguf_models(models)
 }
 
 /// Search HuggingFace Hub API for GGUF models matching a query.
@@ -1507,8 +1559,12 @@ pub async fn resolve_download_target(
         };
     }
 
-    if has_component_marker(&lower_name, "") {
-        let role = infer_component_role(&clean_name, "");
+    if lower_name.ends_with(".gguf_file") || has_component_marker(&lower_name, "") {
+        let role = if lower_name.ends_with(".gguf_file") {
+            "ple"
+        } else {
+            infer_component_role(&clean_name, "")
+        };
         let rel = build_relative_path("component", Some(role), &clean_name);
         return DownloadRoutePlan {
             filename: clean_name,

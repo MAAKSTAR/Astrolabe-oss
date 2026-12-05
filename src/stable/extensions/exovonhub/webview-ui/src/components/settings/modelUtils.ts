@@ -1,5 +1,7 @@
+import { isReasoningSupportedModel } from '../../utils/reasoningSupport';
+
 export type ModelModality = 'llm' | 'image' | 'video' | 'music' | 'component';
-export type ComponentRole = 'vae' | 'encoders' | 'mmproj' | 'loras';
+export type ComponentRole = 'vae' | 'encoders' | 'mmproj' | 'loras' | 'ple';
 
 export interface ModelMetadata {
   rawId: string;
@@ -10,7 +12,7 @@ export interface ModelMetadata {
   relativePath: string;
   modality: ModelModality;
   componentRole: ComponentRole | null;
-  format: 'GGUF' | 'SafeTensors' | 'PyTorch' | 'ONNX' | 'Binary';
+  format: 'GGUF' | 'SafeTensors' | 'HF SafeTensors' | 'PyTorch' | 'ONNX' | 'Binary';
   architecture: string;
   params: string;
   publisher: string;
@@ -46,7 +48,11 @@ export function formatModelDisplayName(modelStr?: string): string {
   return name;
 }
 
-export function detectFileFormat(pathOrId?: string): 'GGUF' | 'SafeTensors' | 'PyTorch' | 'ONNX' | 'Binary' {
+export function detectFileFormat(
+  pathOrId?: string,
+  explicitFormat?: string,
+): 'GGUF' | 'SafeTensors' | 'HF SafeTensors' | 'PyTorch' | 'ONNX' | 'Binary' {
+  if (explicitFormat && explicitFormat.toLowerCase() === 'hf_safetensors') return 'HF SafeTensors';
   if (!pathOrId) return 'GGUF';
   const lower = pathOrId.toLowerCase();
   if (lower.endsWith('.safetensors') || lower.endsWith('.sft')) return 'SafeTensors';
@@ -68,7 +74,7 @@ export function extractModelMetadata(rawId?: string, modelObj?: any): ModelMetad
   const clean = cleanModelId(rawId || modelObj?.id || '');
   const basename = clean.split(/[/\\]/).pop() || clean;
   const displayName = formatModelDisplayName(clean);
-  const format = detectFileFormat(clean);
+  const format = detectFileFormat(clean, modelObj?.format);
 
   // Extract Params (e.g. 4x6B, 26B-A4B, 3.1B, 24B, 4B, 8B, 31B, 35B, 9B, 3B, 1B, 70B, etc.)
   let params = modelObj?.params || '';
@@ -108,11 +114,11 @@ export function extractModelMetadata(rawId?: string, modelObj?: any): ModelMetad
   // Extract Quantization
   let quant = modelObj?.quantization || modelObj?.quant || '';
   if (!quant) {
-    const qMatch = basename.match(/(IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|Q[0-9]_[0-9]|F16|F32|BF16)/i);
+    const qMatch = basename.match(/(PTQ[0-9]+_[0-9]+|PQ[0-9]+_[0-9]+|IQ[0-9]_[A-Z0-9_]+|Q[0-9]_[A-Z0-9_]+|Q[0-9]_[0-9]|F16|F32|BF16)/i);
     if (qMatch) {
       quant = qMatch[1].toUpperCase();
     } else {
-      quant = format === 'SafeTensors' ? 'BF16' : 'GGUF';
+      quant = format === 'SafeTensors' || format === 'HF SafeTensors' ? 'BF16' : 'GGUF';
     }
   }
 
@@ -146,13 +152,15 @@ export function extractModelMetadata(rawId?: string, modelObj?: any): ModelMetad
     : undefined;
 
   const rawBackendRole = typeof modelObj?.component_role === 'string' ? modelObj.component_role.toLowerCase() : '';
-  const validRoles: ComponentRole[] = ['vae', 'encoders', 'mmproj', 'loras'];
+  const validRoles: ComponentRole[] = ['vae', 'encoders', 'mmproj', 'loras', 'ple'];
   let componentRole: ComponentRole | null = validRoles.includes(rawBackendRole as ComponentRole)
     ? (rawBackendRole as ComponentRole)
     : null;
 
   if (!componentRole) {
-    if (lowerRel.includes('/mmproj/') || lowerRel.startsWith('components/mmproj/') || lowerBase.startsWith('mmproj-') || lowerBase.includes('-mmproj-') || lowerBase.includes('mmproj')) {
+    if (lowerBase.endsWith('.gguf_file') || lowerRel.includes('/engram/') || lowerRel.startsWith('engram/') || lowerRel.includes('/ple/') || lowerRel.startsWith('components/ple/')) {
+      componentRole = 'ple';
+    } else if (lowerRel.includes('/mmproj/') || lowerRel.startsWith('components/mmproj/') || lowerBase.startsWith('mmproj-') || lowerBase.includes('-mmproj-') || lowerBase.includes('mmproj')) {
       componentRole = 'mmproj';
     } else if (lowerRel.includes('/vae/') || lowerRel.startsWith('components/vae/') || lowerBase.includes('vae') || lowerBase.endsWith('.ae.safetensors') || lowerBase === 'ae.safetensors' || lowerBase.startsWith('ae.') || lowerArch === 'ae') {
       componentRole = 'vae';
@@ -253,7 +261,17 @@ export function extractModelMetadata(rawId?: string, modelObj?: any): ModelMetad
     /(it|instruct|chat|tool|heretic|neo|freedom|uncensored|agent)/i.test(basename) || /(it|instruct)/i.test(clean)
   );
 
-  const isReasoning = !isComponent && !isDiffusion && !isMusic && /(think|reason|freedom|r1|deepseek)/i.test(basename);
+  const isReasoning =
+    !isComponent &&
+    !isDiffusion &&
+    !isMusic &&
+    isReasoningSupportedModel(basename, {
+      architecture,
+      name: displayName,
+      modality,
+      model_family: modelObj?.model_family,
+      reasoning_capabilities: modelObj?.reasoning_capabilities,
+    });
   const isEmbedding = !isComponent && /(embed|bge|nomic)/i.test(basename);
 
   // Modified Time

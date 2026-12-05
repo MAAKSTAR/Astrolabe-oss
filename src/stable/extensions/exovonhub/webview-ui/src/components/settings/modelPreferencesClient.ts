@@ -1,12 +1,44 @@
+import type { ReasoningEffort, ReasoningMode } from '../../utils/reasoningSupport';
+
 export interface ModelTuningPreference {
   modelId?: string;
   modality?: string;
   modelFamily?: string;
   backendPreference?: string;
+  runtime_id?: string;
+  runtimeId?: string;
   ctxSize?: number;
+  totalLayers?: number;
   nGPULayers?: number;
+  tensor_parallel_size?: number;
+  tensorParallelSize?: number;
+  gpu_memory_utilization?: number;
+  gpuMemoryUtilization?: number;
   temperature?: number;
   topP?: number;
+  topK?: number;
+  minP?: number;
+  repeatPenalty?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  reasoningMode?: ReasoningMode;
+  reasoningEffort?: ReasoningEffort;
+  lazyMode?: 'auto' | 'on' | 'off';
+  lazy_mode?: 'auto' | 'on' | 'off';
+  offloadPleToCpu?: boolean;
+  offload_ple_to_cpu?: boolean;
+  plePath?: string;
+  ple_path?: string;
+  overrideTensor?: string;
+  override_tensor?: string;
+  speculativeType?: string;
+  speculative_type?: string;
+  specDraftNMax?: number;
+  spec_draft_n_max?: number;
+  specDraftNMin?: number;
+  spec_draft_n_min?: number;
+  lookupCachePath?: string;
+  lookup_cache_path?: string;
   nThreads?: number;
   nBatch?: number;
   nUbatch?: number;
@@ -109,9 +141,28 @@ export function resolveSavedModelPreference(
 }
 
 export interface InspectorTuningState {
+  runtimeId?: string;
+  tensorParallelSize?: number;
+  gpuMemoryUtilization?: number;
   ctxSize: number;
   nGPULayers: number;
   temperature: number;
+  topP?: number;
+  topK?: number;
+  minP?: number;
+  repeatPenalty?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  reasoningMode?: ReasoningMode;
+  reasoningEffort?: ReasoningEffort;
+  lazyMode?: 'auto' | 'on' | 'off';
+  offloadPleToCpu?: boolean;
+  plePath?: string;
+  overrideTensor?: string;
+  speculativeType?: string;
+  specDraftNMax?: number;
+  specDraftNMin?: number;
+  lookupCachePath?: string;
   nThreads: number;
   nBatch: number;
   nUbatch: number;
@@ -149,6 +200,7 @@ export interface InspectorModelMeta {
   isVideo?: boolean;
   modality?: string;
   modelFamily?: string;
+  totalLayers?: number;
 }
 
 /**
@@ -224,8 +276,16 @@ export function buildModelTuningRequest(
   return {
     modality: 'llm',
     modelFamily: 'text_llm',
+    ...(state.runtimeId ? { runtime_id: state.runtimeId } : {}),
     ctxSize: state.ctxSize,
+    totalLayers: meta.totalLayers,
     nGPULayers: state.nGPULayers,
+    ...(typeof state.tensorParallelSize === 'number'
+      ? { tensor_parallel_size: state.tensorParallelSize }
+      : {}),
+    ...(typeof state.gpuMemoryUtilization === 'number'
+      ? { gpu_memory_utilization: state.gpuMemoryUtilization }
+      : {}),
     nThreads: state.nThreads,
     nBatch: state.nBatch,
     nUbatch: state.nUbatch,
@@ -233,6 +293,49 @@ export function buildModelTuningRequest(
     useMmap: state.useMmap,
     offloadContextToCpu: state.offloadContextToCpu,
     temperature: state.temperature,
+    ...(typeof state.topP === 'number' ? { topP: state.topP } : {}),
+    ...(typeof state.topK === 'number' ? { topK: state.topK } : {}),
+    ...(typeof state.minP === 'number' ? { minP: state.minP } : {}),
+    ...(typeof state.repeatPenalty === 'number' ? { repeatPenalty: state.repeatPenalty } : {}),
+    ...(typeof state.frequencyPenalty === 'number' ? { frequencyPenalty: state.frequencyPenalty } : {}),
+    ...(typeof state.presencePenalty === 'number' ? { presencePenalty: state.presencePenalty } : {}),
+    ...(state.reasoningMode ? { reasoningMode: state.reasoningMode } : {}),
+    ...(state.reasoningEffort ? { reasoningEffort: state.reasoningEffort } : {}),
+    ...(includeTarget
+      ? {
+          ...(state.lazyMode ? { lazy_mode: state.lazyMode } : {}),
+          ...(typeof state.offloadPleToCpu === 'boolean'
+            ? { offload_ple_to_cpu: state.offloadPleToCpu }
+            : {}),
+          ...(state.plePath?.trim() ? { ple_path: state.plePath.trim() } : {}),
+          ...(state.overrideTensor?.trim() ? { override_tensor: state.overrideTensor.trim() } : {}),
+          ...(state.speculativeType && state.speculativeType !== 'none'
+            ? {
+                speculative_type: state.speculativeType,
+                ...(typeof state.specDraftNMax === 'number'
+                  ? { spec_draft_n_max: state.specDraftNMax }
+                  : {}),
+                ...(typeof state.specDraftNMin === 'number'
+                  ? { spec_draft_n_min: state.specDraftNMin }
+                  : {}),
+                ...(state.lookupCachePath?.trim() && state.speculativeType.startsWith('ngram-')
+                  ? { lookup_cache_path: state.lookupCachePath.trim() }
+                  : {}),
+              }
+            : {}),
+        }
+      : {
+          ...(state.lazyMode ? { lazyMode: state.lazyMode } : {}),
+          ...(typeof state.offloadPleToCpu === 'boolean'
+            ? { offloadPleToCpu: state.offloadPleToCpu }
+            : {}),
+          ...(state.plePath?.trim() ? { plePath: state.plePath.trim() } : {}),
+          ...(state.overrideTensor?.trim() ? { overrideTensor: state.overrideTensor.trim() } : {}),
+          ...(state.speculativeType ? { speculativeType: state.speculativeType } : {}),
+          ...(typeof state.specDraftNMax === 'number' ? { specDraftNMax: state.specDraftNMax } : {}),
+          ...(typeof state.specDraftNMin === 'number' ? { specDraftNMin: state.specDraftNMin } : {}),
+          ...(state.lookupCachePath?.trim() ? { lookupCachePath: state.lookupCachePath.trim() } : {}),
+        }),
     cacheTypeK: state.cacheTypeK,
     cacheTypeV: state.cacheTypeV,
   };

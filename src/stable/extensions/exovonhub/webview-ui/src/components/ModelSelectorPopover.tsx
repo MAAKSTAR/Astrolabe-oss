@@ -139,7 +139,7 @@ const ModelSelectorPopoverInner: React.FC<ModelSelectorPopoverProps> = ({
   return (
     <div
       ref={rootRef}
-      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col max-h-[min(340px,56vh)] border border-white/10 bg-[#18181b]/95 backdrop-blur-xl text-zinc-200 font-sans"
+      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl shadow-2xl z-50 overflow-hidden flex flex-col max-h-[min(340px,56vh)] border border-white/[0.08] bg-[#141416]/80 backdrop-blur-md text-zinc-200 font-sans"
     >
       {/* Clean Header Strip */}
       <div className="px-2.5 min-[360px]:px-3 pt-2 pb-1.5 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-1.5 shrink-0">
@@ -176,7 +176,7 @@ const ModelSelectorPopoverInner: React.FC<ModelSelectorPopoverProps> = ({
               e.stopPropagation();
               vscodeApi?.postMessage({ command: 'unloadLocalModel', target: 'diffusion' });
             }}
-            className="text-[10px] font-medium text-zinc-300 hover:text-rose-300 px-1.5 py-0.5 rounded bg-white/[0.06] hover:bg-rose-500/15 border border-white/10 truncate max-w-[110px] cursor-pointer shrink-0"
+            className="text-[10px] font-medium text-zinc-400 hover:text-rose-300 px-2 py-0.5 rounded-md hover:bg-rose-500/15 truncate max-w-[110px] cursor-pointer shrink-0 transition-colors"
           >
             Unload {activeDiffusionModality === 'video' ? 'Video' : 'Image'}
           </button>
@@ -257,7 +257,7 @@ const ModelSelectorPopoverInner: React.FC<ModelSelectorPopoverProps> = ({
                             target: isVisual ? 'diffusion' : 'primary',
                           });
                         }}
-                        className="px-2 py-0.5 rounded text-[11px] font-medium text-zinc-300 hover:text-rose-300 bg-white/[0.06] hover:bg-rose-500/15 border border-white/10 transition-colors cursor-pointer"
+                        className="px-2 py-0.5 rounded-md text-[11px] font-medium text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
                       >
                         Unload
                       </button>
@@ -269,7 +269,7 @@ const ModelSelectorPopoverInner: React.FC<ModelSelectorPopoverProps> = ({
                         e.stopPropagation();
                         handleLoadModel(m, modelBaseName, isVisual);
                       }}
-                      className="px-2.5 py-0.5 rounded text-[11px] font-medium text-zinc-200 hover:text-white bg-white/[0.07] hover:bg-white/[0.15] border border-white/10 transition-colors cursor-pointer"
+                      className="px-2 py-0.5 rounded-md text-[11px] font-medium text-zinc-300 hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
                     >
                       Load
                     </button>

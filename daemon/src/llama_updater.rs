@@ -7,18 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use axum::{extract::State, http::StatusCode, Json};
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 use crate::hardware;
 use crate::llama_server::LlamaServerEngine;
 use crate::llama_updater_fs::{extract_and_find_bin_dir, probe_llama_server_version, swap_runtime_files};
 use crate::llama_updater_match::{select_best_release, select_platform_patterns, GhRelease};
+use crate::runtime_net::{download_file_resilient, fetch_github_releases_resilient};
 use crate::{ActiveEngine, AppState};
 
-const RELEASES_API_URL: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/ggml-org/llama.cpp/releases/download/";
 
 static UPDATE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
@@ -63,32 +61,7 @@ pub struct LlamaUpdateResult {
 }
 
 async fn fetch_upstream_releases() -> Result<Vec<GhRelease>, (bool, String)> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| (false, format!("Failed to construct HTTP client: {}", e)))?;
-
-    let res = client
-        .get(RELEASES_API_URL)
-        .header("User-Agent", "Astrolabe-IDE")
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| (false, format!("Failed to reach GitHub releases API: {}", e)))?;
-
-    let status = res.status();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err((
-            true,
-            format!("GitHub API rate limit exceeded (HTTP {}). Try again later.", status.as_u16()),
-        ));
-    }
-    if !status.is_success() {
-        return Err((false, format!("GitHub API returned HTTP {}", status.as_u16())));
-    }
-    res.json::<Vec<GhRelease>>()
-        .await
-        .map_err(|e| (false, format!("Failed to parse GitHub releases JSON: {}", e)))
+    fetch_github_releases_resilient("ggml-org/llama.cpp", 8).await
 }
 
 pub async fn check_llama_update_handler(State(state): State<Arc<AppState>>) -> Json<LlamaVersionStatus> {
@@ -290,30 +263,7 @@ async fn resolve_download_source(req: &InstallLlamaUpdateRequest) -> Result<(Str
 }
 
 async fn download_to_file(url: &str, dest: &Path) -> Result<(), String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let res = client
-        .get(url)
-        .header("User-Agent", "Astrolabe-IDE")
-        .send()
-        .await
-        .map_err(|e| format!("Download failed: {}", e))?;
-
-    if !res.status().is_success() {
-        return Err(format!("Download returned HTTP {}", res.status().as_u16()));
-    }
-
-    let mut file = tokio::fs::File::create(dest).await.map_err(|e| format!("File create error: {}", e))?;
-    let mut stream = res.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("Stream read error: {}", e))?;
-        file.write_all(&bytes).await.map_err(|e| format!("Disk write error: {}", e))?;
-    }
-    file.flush().await.map_err(|e| format!("Disk flush error: {}", e))?;
-    Ok(())
+    download_file_resilient(url, dest, |_, _| async {}).await
 }
 
 async fn unload_active_llama_server(state: &Arc<AppState>) -> bool {

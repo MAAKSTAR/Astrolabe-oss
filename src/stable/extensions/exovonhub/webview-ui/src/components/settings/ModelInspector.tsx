@@ -5,6 +5,16 @@ import { ModelCapabilityBadges } from './ModelCapabilityIcons';
 import { MemoryPoolRings } from './MemoryPoolRings';
 import { DiffusionFlashAttnControl, type DiffusionFlashAttnMode } from './DiffusionFlashAttnControl';
 import { buildModelTuningRequest, type ModelTuningPreference } from './modelPreferencesClient';
+import {
+  clampReasoningSelection,
+  getReasoningCapabilities,
+  normalizeReasoningEffort,
+  normalizeReasoningMode,
+  type ReasoningEffort,
+  type ReasoningMode,
+} from '../../utils/reasoningSupport';
+import { TextLlmTuningSection } from './TextLlmTuningSection';
+import { useRuntimesCatalog } from './useRuntimesCatalog';
 
 const normalizeDiffusionFlashAttn = (
   val: boolean | DiffusionFlashAttnMode | undefined,
@@ -117,6 +127,16 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     return extractModelMetadata(model?.id, model);
   }, [model]);
 
+  const reasoningCapabilities = useMemo(() => {
+    return getReasoningCapabilities(model?.id || model?.name, {
+      architecture: meta.architecture,
+      name: meta.displayName,
+      modality: meta.modality,
+      model_family: model?.model_family,
+      reasoning_capabilities: model?.reasoning_capabilities,
+    });
+  }, [model, meta]);
+
   const maxContextSupported = meta.maxContextLength;
   const totalModelLayers = meta.totalLayers;
   const maxCpuThreads = useMemo(() => {
@@ -140,6 +160,50 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   });
   const [nGPULayers, setNGPULayers] = useState<number>(() => savedPreference?.nGPULayers ?? totalModelLayers ?? 999);
   const [temperature, setTemperature] = useState<number>(() => savedPreference?.temperature ?? 0.7);
+  const [topP, setTopP] = useState<number>(() => savedPreference?.topP ?? 0.95);
+  const [topK, setTopK] = useState<number>(() => savedPreference?.topK ?? 0);
+  const [minP, setMinP] = useState<number>(() => savedPreference?.minP ?? 0.0);
+  const [repeatPenalty, setRepeatPenalty] = useState<number>(() => savedPreference?.repeatPenalty ?? 1.0);
+  const [frequencyPenalty, setFrequencyPenalty] = useState<number>(() => savedPreference?.frequencyPenalty ?? 0.0);
+  const [presencePenalty, setPresencePenalty] = useState<number>(() => savedPreference?.presencePenalty ?? 0.0);
+  const [reasoningMode, setReasoningMode] = useState<ReasoningMode>(() =>
+    clampReasoningSelection(
+      normalizeReasoningMode(savedPreference?.reasoningMode),
+      normalizeReasoningEffort(savedPreference?.reasoningEffort),
+      reasoningCapabilities,
+    ).mode,
+  );
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() =>
+    clampReasoningSelection(
+      normalizeReasoningMode(savedPreference?.reasoningMode),
+      normalizeReasoningEffort(savedPreference?.reasoningEffort),
+      reasoningCapabilities,
+    ).effort,
+  );
+  const [lazyMode, setLazyMode] = useState<'auto' | 'on' | 'off'>(
+    () => (savedPreference?.lazyMode ?? savedPreference?.lazy_mode ?? 'auto') as 'auto' | 'on' | 'off',
+  );
+  const [offloadPleToCpu, setOffloadPleToCpu] = useState<boolean>(
+    () => savedPreference?.offloadPleToCpu ?? savedPreference?.offload_ple_to_cpu ?? false,
+  );
+  const [plePath, setPlePath] = useState<string>(
+    () => savedPreference?.plePath ?? savedPreference?.ple_path ?? '',
+  );
+  const [overrideTensor, setOverrideTensor] = useState<string>(
+    () => savedPreference?.overrideTensor ?? savedPreference?.override_tensor ?? '',
+  );
+  const [speculativeType, setSpeculativeType] = useState<string>(
+    () => savedPreference?.speculativeType ?? savedPreference?.speculative_type ?? 'none',
+  );
+  const [specDraftNMax, setSpecDraftNMax] = useState<number>(
+    () => savedPreference?.specDraftNMax ?? savedPreference?.spec_draft_n_max ?? 3,
+  );
+  const [specDraftNMin, setSpecDraftNMin] = useState<number>(
+    () => savedPreference?.specDraftNMin ?? savedPreference?.spec_draft_n_min ?? 0,
+  );
+  const [lookupCachePath, setLookupCachePath] = useState<string>(
+    () => savedPreference?.lookupCachePath ?? savedPreference?.lookup_cache_path ?? '',
+  );
   const [nThreads, setNThreads] = useState<number>(() => savedPreference?.nThreads ?? maxCpuThreads);
   const [nBatch, setNBatch] = useState<number>(() => savedPreference?.nBatch ?? 2048);
   const [nUbatch, setNUbatch] = useState<number>(() => savedPreference?.nUbatch ?? 512);
@@ -148,6 +212,14 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   const [offloadContextToCpu, setOffloadContextToCpu] = useState<boolean>(() => savedPreference?.offloadContextToCpu ?? false);
   const [cacheTypeK, setCacheTypeK] = useState<'f16' | 'q8_0' | 'q4_0'>(() => normalizeKvCacheType(savedPreference?.cacheTypeK));
   const [cacheTypeV, setCacheTypeV] = useState<'f16' | 'q8_0' | 'q4_0'>(() => normalizeKvCacheType(savedPreference?.cacheTypeV));
+  const [runtimeId, setRuntimeId] = useState<string>(() => savedPreference?.runtime_id ?? savedPreference?.runtimeId ?? '');
+  const [tensorParallelSize, setTensorParallelSize] = useState<number>(
+    () => savedPreference?.tensor_parallel_size ?? savedPreference?.tensorParallelSize ?? 1,
+  );
+  const [gpuMemoryUtilization, setGpuMemoryUtilization] = useState<number>(
+    () => savedPreference?.gpu_memory_utilization ?? savedPreference?.gpuMemoryUtilization ?? 0.9,
+  );
+  const { data: runtimesData } = useRuntimesCatalog(vscodeApi, true);
 
   // Diffusion, Video & Flow State
   const [diffSteps, setDiffSteps] = useState<number>(() => savedPreference?.steps ?? 20);
@@ -214,6 +286,15 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       if (m.id === model?.id) return false;
       const mMeta = extractModelMetadata(m.id, m);
       return mMeta.componentRole === 'encoders';
+    });
+  }, [availableLocalModels, model?.id]);
+
+  const availablePleTables = useMemo(() => {
+    if (!availableLocalModels || !Array.isArray(availableLocalModels)) return [];
+    return availableLocalModels.filter(m => {
+      if (m.id === model?.id) return false;
+      const mMeta = extractModelMetadata(m.id, m);
+      return mMeta.componentRole === 'ple' || String(m.path || m.id || '').toLowerCase().endsWith('.gguf_file');
     });
   }, [availableLocalModels, model?.id]);
 
@@ -388,11 +469,15 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     const estGpu = gpuWeights + gpuKv + gpuCompute + gpuDriverOverhead;
     const estCpu = cpuWeights + cpuKv + cpuCompute + hostStaging;
 
+    const cpuDetailText = gpuRatio >= 1
+      ? `Full GPU offload (0.0G weights) • Host staging ${(cpuCompute + hostStaging).toFixed(1)}G`
+      : `Weights ${cpuWeights.toFixed(1)}G • KV ${cpuKv.toFixed(1)}G • Host ${(cpuCompute + hostStaging).toFixed(1)}G`;
+
     return {
       llmGpuGb: estGpu,
       llmCpuGb: estCpu,
       llmGpuDetail: `Weights ${gpuWeights.toFixed(1)}G • KV ${gpuKv.toFixed(1)}G • Compute ${(gpuCompute + gpuDriverOverhead).toFixed(1)}G`,
-      llmCpuDetail: `Weights ${cpuWeights.toFixed(1)}G • KV ${cpuKv.toFixed(1)}G • Host ${(cpuCompute + hostStaging).toFixed(1)}G`
+      llmCpuDetail: cpuDetailText
     };
   }, [
     model?.size_bytes, meta.sizeBytes, meta.architecture, meta.displayName,
@@ -455,13 +540,39 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
     });
   };
 
-  const collectTuningRequest = (includeTarget: boolean) =>
-    buildModelTuningRequest(
+  const collectTuningRequest = (includeTarget: boolean) => {
+    const runtimes = runtimesData?.runtimes ?? [];
+    const resolvedRt = runtimeId
+      ? runtimes.find((r) => r.id === runtimeId)
+      : runtimes.find((r) => r.id === runtimesData?.default_runtime_id) ??
+        runtimes.find((r) => r.id === runtimesData?.active_runtime_id);
+    const caps = resolvedRt?.capabilities;
+
+    return buildModelTuningRequest(
       meta,
       {
+        runtimeId: runtimeId || undefined,
+        tensorParallelSize: caps?.supports_tp ? tensorParallelSize : undefined,
+        gpuMemoryUtilization: caps?.supports_gpu_mem_util ? gpuMemoryUtilization : undefined,
         ctxSize,
         nGPULayers,
         temperature,
+        topP,
+        topK,
+        minP,
+        repeatPenalty: caps?.supports_repeat_penalty === false ? undefined : repeatPenalty,
+        frequencyPenalty,
+        presencePenalty,
+        reasoningMode,
+        reasoningEffort,
+        lazyMode,
+        offloadPleToCpu,
+        plePath,
+        overrideTensor,
+        speculativeType,
+        specDraftNMax,
+        specDraftNMin,
+        lookupCachePath,
         nThreads,
         nBatch,
         nUbatch,
@@ -495,6 +606,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       },
       { includeTarget },
     );
+  };
 
   const persistDiffusionDefaults = () => {
     try {
@@ -753,14 +865,14 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                   </span>
                 )}
                 {isGhost && (
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-400 border border-sky-500/30">
-                    <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800/90 text-zinc-200 border border-white/10">
+                    <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
                     Inline Ghost
                   </span>
                 )}
                 {isDiffusion && (
-                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-purple-500/15 text-purple-400 border border-purple-500/30">
-                    <span className="w-1.5 h-1.5 rounded-full bg-purple-400" />
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-zinc-800/90 text-zinc-200 border border-white/10">
+                    <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
                     {meta.isVideo ? 'Video Worker' : 'Diffusion Worker'}
                   </span>
                 )}
@@ -991,32 +1103,32 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                   </span>
                 )}
                 {meta.isVision && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Multimodal Vision (VL)
                   </span>
                 )}
                 {meta.isDiffusion && !meta.isVideo && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-purple-500/10 text-purple-300 border border-purple-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Diffusion / Image Synthesis
                   </span>
                 )}
                 {meta.isVideo && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-purple-500/10 text-purple-300 border border-purple-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Video Synthesis
                   </span>
                 )}
                 {meta.isMusic && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Music & Audio Synthesis
                   </span>
                 )}
                 {meta.isMmproj && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Vision Projector (mmproj)
                   </span>
                 )}
                 {meta.isEmbedding && (
-                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-blue-500/10 text-blue-300 border border-blue-500/20">
+                  <span className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800/90 text-zinc-200 border border-white/10">
                     Text Embeddings
                   </span>
                 )}
@@ -1467,7 +1579,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                       type="button"
                       onClick={() => setDiffOffloadRam(!diffOffloadRam)}
                       className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer border border-white/10 shrink-0 ${
-                        diffOffloadRam ? 'bg-amber-400' : 'bg-zinc-800'
+                        diffOffloadRam ? 'bg-white' : 'bg-zinc-800'
                       }`}
                     >
                       <span
@@ -1857,7 +1969,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                   <div>
                     <span className="text-xs font-bold text-zinc-400 uppercase tracking-wider block">Component Role</span>
                     <div className="mt-1 flex items-center gap-2">
-                      <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                      <span className="px-2.5 py-1 rounded-md text-xs font-semibold bg-zinc-800/90 text-zinc-200 border border-white/10">
                         {meta.isMmproj
                           ? 'Multimodal Vision Projector (mmproj)'
                           : meta.architecture.toLowerCase().includes('clip') || meta.basename.toLowerCase().includes('clip')
@@ -1918,327 +2030,88 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
             </div>
           ) : (
             /* ---------------- TEXT LLM INFERENCE & VRAM TUNING ---------------- */
-            <div className="space-y-5">
-              <div>
-                <h3 className="text-sm font-bold text-white tracking-wide">Runtime & Hardware Parameters</h3>
-                <p className="text-xs text-zinc-300 mt-0.5 font-normal">
-                  Tune memory limits, offload layers, and sampling hyperparameters for local inference.
-                </p>
-              </div>
-
-              <MemoryPoolRings
-                gpuProjectedGb={llmGpuGb}
-                gpuTotalGb={gpuTotalGb}
-                gpuFreeGb={gpuFreeGb}
-                cpuProjectedGb={llmCpuGb}
-                cpuTotalGb={cpuTotalGb}
-                cpuAvailableGb={cpuAvailGb}
-                hasHardwareInfo={hasHardwareInfo}
-                isUnifiedMemory={isUnifiedMemory}
-                gpuDetail={llmGpuDetail}
-                cpuDetail={llmCpuDetail}
-              />
-
-              {/* 1. Context Length */}
-              <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">Context Length</label>
-                    <span className="text-xs text-zinc-400 mt-0.5 font-normal block">
-                      Maximum token window for prompt & code context
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={2048}
-                      max={sliderMaxContext}
-                      step={1024}
-                      value={ctxSize}
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value, 10);
-                        if (!isNaN(val)) {
-                          setCtxSize(Math.max(2048, Math.min(sliderMaxContext, val)));
-                        }
-                      }}
-                      className="w-24 bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1 font-mono text-xs text-white text-right focus:outline-none focus:border-white/40"
-                    />
-                    <span className="text-xs text-zinc-400 font-mono">tokens</span>
-                  </div>
-                </div>
-
-                {/* Clean Context Presets Row (2K..256K only) */}
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {contextPresets.map((val) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => setCtxSize(val)}
-                      className={`px-3 py-1 rounded-md text-xs font-mono transition-colors cursor-pointer ${
-                        ctxSize === val
-                          ? 'bg-white text-zinc-950 font-bold shadow-sm'
-                          : 'bg-zinc-800/80 text-zinc-300 hover:text-white hover:bg-zinc-700 border border-white/10 font-medium'
-                      }`}
-                    >
-                      {val >= 1048576 ? `${val / 1048576}M` : `${Math.round(val / 1024)}K`}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Slider */}
-                <input
-                  type="range"
-                  min="2048"
-                  max={sliderMaxContext}
-                  step="1024"
-                  value={ctxSize}
-                  onChange={(e) => setCtxSize(parseInt(e.target.value, 10))}
-                  className="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-white"
-                />
-                <div className="flex justify-between text-[11px] text-zinc-400 font-mono">
-                  <span>2K</span>
-                  <span>{ctxSize.toLocaleString()} tokens active</span>
-                  <span>
-                    {typeof maxContextSupported === 'number' && maxContextSupported > 0
-                      ? `${Math.round(maxContextSupported / 1024)}K`
-                      : `${Math.round(sliderMaxContext / 1024)}K`}
-                  </span>
-                </div>
-              </div>
-
-              {/* 2. GPU Offload Layers */}
-              {renderGpuOffloadControl(
-                nGPULayers,
-                setNGPULayers,
-                'Transformer layers allocated to GPU VRAM'
-              )}
-
-              {/* 3. Evaluation & Physical Batch Sizes */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* Evaluation Batch Size */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-2">
-                  <label className="text-xs font-semibold text-zinc-100 block">Evaluation Batch Size (n_batch)</label>
-                  <span className="text-[11px] text-zinc-400 block">Prompt processing evaluation chunk size</span>
-                  <div className="flex items-center gap-1.5 pt-1">
-                    {[512, 1024, 2048, 4096].map((b) => (
-                      <button
-                        key={b}
-                        type="button"
-                        onClick={() => setNBatch(b)}
-                        className={`flex-1 py-1 rounded text-xs font-mono transition-colors cursor-pointer ${
-                          nBatch === b
-                            ? 'bg-white text-zinc-950 font-bold'
-                            : 'bg-zinc-800 text-zinc-300 hover:text-white border border-white/10'
-                        }`}
-                      >
-                        {b}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Physical Batch Size */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-2">
-                  <label className="text-xs font-semibold text-zinc-100 block">Physical Batch Size (n_ubatch)</label>
-                  <span className="text-[11px] text-zinc-400 block">Physical micro-batch size for GPU execution</span>
-                  <div className="flex items-center gap-1.5 pt-1">
-                    {[128, 256, 512, 1024].map((ub) => (
-                      <button
-                        key={ub}
-                        type="button"
-                        onClick={() => setNUbatch(ub)}
-                        className={`flex-1 py-1 rounded text-xs font-mono transition-colors cursor-pointer ${
-                          nUbatch === ub
-                            ? 'bg-white text-zinc-950 font-bold'
-                            : 'bg-zinc-800 text-zinc-300 hover:text-white border border-white/10'
-                        }`}
-                      >
-                        {ub}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {/* 4. CPU Thread Count */}
-              <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">CPU Thread Pool Size</label>
-                    <span className="text-xs text-zinc-400 mt-0.5 font-normal">Compute threads for CPU layers and matrix operations</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      max={Math.max(maxCpuThreads, nThreads)}
-                      step={1}
-                      value={nThreads}
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value, 10);
-                        if (!isNaN(val)) setNThreads(Math.max(1, Math.min(Math.max(maxCpuThreads, nThreads), val)));
-                      }}
-                      className="w-16 bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1 font-mono text-xs text-white text-right focus:outline-none focus:border-white/40"
-                    />
-                    <span className="text-xs text-zinc-400 font-mono">threads</span>
-                  </div>
-                </div>
-
-                <input
-                  type="range"
-                  min="1"
-                  max={Math.max(maxCpuThreads, nThreads)}
-                  step="1"
-                  value={nThreads}
-                  onChange={(e) => setNThreads(parseInt(e.target.value, 10))}
-                  className="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-white"
-                />
-              </div>
-
-              {/* 5. Kernel Toggles: Flash Attention, Try mmap & Context Offload */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {/* Flash Attention */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">Flash Attention (FA2)</label>
-                    <span className="text-[11px] text-zinc-400 mt-0.5 block">
-                      Tiled on-chip attention (lower VRAM footprint)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setFlashAttn(!flashAttn)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer border border-white/10 shrink-0 ${
-                      flashAttn ? 'bg-white' : 'bg-zinc-800'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full transition-transform ${
-                        flashAttn ? 'translate-x-6 bg-zinc-950' : 'translate-x-1 bg-zinc-400'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Try mmap() */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">Memory Mapping (mmap)</label>
-                    <span className="text-[11px] text-zinc-400 mt-0.5 block">
-                      Zero-copy disk memory-mapping (fast startup)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setUseMmap(!useMmap)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer border border-white/10 shrink-0 ${
-                      useMmap ? 'bg-white' : 'bg-zinc-800'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full transition-transform ${
-                        useMmap ? 'translate-x-6 bg-zinc-950' : 'translate-x-1 bg-zinc-400'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Offload Context to CPU Memory (KV in RAM) */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">Offload Context to CPU</label>
-                    <span className="text-[11px] text-zinc-400 mt-0.5 block">
-                      Keeps KV cache in system RAM instead of GPU VRAM
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setOffloadContextToCpu(!offloadContextToCpu)}
-                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer border border-white/10 shrink-0 ${
-                      offloadContextToCpu ? 'bg-amber-400' : 'bg-zinc-800'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-4 w-4 transform rounded-full transition-transform ${
-                        offloadContextToCpu ? 'translate-x-6 bg-zinc-950' : 'translate-x-1 bg-zinc-400'
-                      }`}
-                    />
-                  </button>
-                </div>
-              </div>
-
-              {/* 6. KV Cache Quantization Type */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {/* K Cache Quantization Type */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-2">
-                  <label className="text-xs font-semibold text-zinc-100 block">K Cache Quantization Type</label>
-                  <span className="text-[11px] text-zinc-400 block">
-                    Quantize Key tensor cache to compress memory footprint
-                  </span>
-                  <select
-                    value={cacheTypeK}
-                    onChange={(e) => setCacheTypeK(e.target.value as 'f16' | 'q8_0' | 'q4_0')}
-                    className="w-full mt-1 bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-white/40 cursor-pointer"
-                  >
-                    <option value="f16">f16 (FP16 Unquantized)</option>
-                    <option value="q8_0">q8_0 (8-bit Quantized)</option>
-                    <option value="q4_0">q4_0 (4-bit Quantized)</option>
-                  </select>
-                </div>
-
-                {/* V Cache Quantization Type */}
-                <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-2">
-                  <label className="text-xs font-semibold text-zinc-100 block">V Cache Quantization Type</label>
-                  <span className="text-[11px] text-zinc-400 block">
-                    Quantize Value tensor cache to compress memory footprint
-                  </span>
-                  <select
-                    value={cacheTypeV}
-                    onChange={(e) => setCacheTypeV(e.target.value as 'f16' | 'q8_0' | 'q4_0')}
-                    className="w-full mt-1 bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-white/40 cursor-pointer"
-                  >
-                    <option value="f16">f16 (FP16 Unquantized)</option>
-                    <option value="q8_0">q8_0 (8-bit Quantized)</option>
-                    <option value="q4_0">q4_0 (4-bit Quantized)</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* 7. Sampling Temperature */}
-              <div className="bg-[#141416] border border-white/10 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <label className="text-xs font-semibold text-zinc-100 block">Sampling Temperature</label>
-                    <span className="text-xs text-zinc-400 mt-0.5 font-normal block">
-                      Lower values produce more deterministic code; higher values are more creative
-                    </span>
-                  </div>
-                  <span className="bg-zinc-800/90 text-white font-mono text-xs font-bold px-2 py-0.5 rounded border border-white/10">
-                    {temperature.toFixed(2)}
-                  </span>
-                </div>
-
-                <input
-                  type="range"
-                  min="0.0"
-                  max="1.5"
-                  step="0.05"
-                  value={temperature}
-                  onChange={(e) => setTemperature(parseFloat(e.target.value))}
-                  className="w-full h-1.5 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-white"
-                />
-                <div className="flex justify-between text-[11px] text-zinc-400 font-mono">
-                  <span>0.0 (Precise)</span>
-                  <span>0.7 (Balanced)</span>
-                  <span>1.5 (Creative)</span>
-                </div>
-              </div>
-
-              {/* 8. Unified Morphing Load / Progress / Unload Action Button */}
-              <div className="pt-2">
-                {renderPrimaryActionButton('Load Model with Settings')}
-              </div>
-            </div>
+            <TextLlmTuningSection
+              runtimesData={runtimesData}
+              runtimeId={runtimeId}
+              setRuntimeId={setRuntimeId}
+              modelMeta={meta}
+              gpuProjectedGb={llmGpuGb}
+              gpuTotalGb={gpuTotalGb}
+              gpuFreeGb={gpuFreeGb}
+              cpuProjectedGb={llmCpuGb}
+              cpuTotalGb={cpuTotalGb}
+              cpuAvailGb={cpuAvailGb}
+              hasHardwareInfo={hasHardwareInfo}
+              isUnifiedMemory={isUnifiedMemory}
+              gpuDetail={llmGpuDetail}
+              cpuDetail={llmCpuDetail}
+              ctxSize={ctxSize}
+              setCtxSize={setCtxSize}
+              contextPresets={contextPresets}
+              sliderMaxContext={sliderMaxContext}
+              maxContextSupported={maxContextSupported}
+              nGPULayers={nGPULayers}
+              setNGPULayers={setNGPULayers}
+              renderGpuOffloadControl={renderGpuOffloadControl}
+              tensorParallelSize={tensorParallelSize}
+              setTensorParallelSize={setTensorParallelSize}
+              gpuMemoryUtilization={gpuMemoryUtilization}
+              setGpuMemoryUtilization={setGpuMemoryUtilization}
+              nBatch={nBatch}
+              setNBatch={setNBatch}
+              nUbatch={nUbatch}
+              setNUbatch={setNUbatch}
+              nThreads={nThreads}
+              setNThreads={setNThreads}
+              maxCpuThreads={maxCpuThreads}
+              flashAttn={flashAttn}
+              setFlashAttn={setFlashAttn}
+              useMmap={useMmap}
+              setUseMmap={setUseMmap}
+              offloadContextToCpu={offloadContextToCpu}
+              setOffloadContextToCpu={setOffloadContextToCpu}
+              cacheTypeK={cacheTypeK}
+              setCacheTypeK={setCacheTypeK}
+              cacheTypeV={cacheTypeV}
+              setCacheTypeV={setCacheTypeV}
+              temperature={temperature}
+              setTemperature={setTemperature}
+              topP={topP}
+              setTopP={setTopP}
+              topK={topK}
+              setTopK={setTopK}
+              minP={minP}
+              setMinP={setMinP}
+              repeatPenalty={repeatPenalty}
+              setRepeatPenalty={setRepeatPenalty}
+              frequencyPenalty={frequencyPenalty}
+              setFrequencyPenalty={setFrequencyPenalty}
+              presencePenalty={presencePenalty}
+              setPresencePenalty={setPresencePenalty}
+              reasoningCapabilities={reasoningCapabilities}
+              reasoningMode={reasoningMode}
+              setReasoningMode={setReasoningMode}
+              reasoningEffort={reasoningEffort}
+              setReasoningEffort={setReasoningEffort}
+              availablePleTables={availablePleTables}
+              lazyMode={lazyMode}
+              setLazyMode={setLazyMode}
+              offloadPleToCpu={offloadPleToCpu}
+              setOffloadPleToCpu={setOffloadPleToCpu}
+              plePath={plePath}
+              setPlePath={setPlePath}
+              overrideTensor={overrideTensor}
+              setOverrideTensor={setOverrideTensor}
+              speculativeType={speculativeType}
+              setSpeculativeType={setSpeculativeType}
+              specDraftNMax={specDraftNMax}
+              setSpecDraftNMax={setSpecDraftNMax}
+              specDraftNMin={specDraftNMin}
+              setSpecDraftNMin={setSpecDraftNMin}
+              lookupCachePath={lookupCachePath}
+              setLookupCachePath={setLookupCachePath}
+              renderPrimaryActionButton={renderPrimaryActionButton}
+            />
           )
         )}
 
@@ -2314,7 +2187,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                 </div>
 
                 {isGhost && (
-                  <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400 border border-sky-500/30">
+                  <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-800/90 text-zinc-200 border border-white/10">
                     ● Active Ghost
                   </span>
                 )}
@@ -2357,7 +2230,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                   </div>
 
                   {isDiffusion && (
-                    <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-400 border border-purple-500/30">
+                    <span className="shrink-0 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-zinc-800/90 text-zinc-200 border border-white/10">
                       ● Active Worker
                     </span>
                   )}

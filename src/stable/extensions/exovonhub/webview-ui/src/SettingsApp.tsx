@@ -4,6 +4,10 @@ import { TrustedBadge, isTrustedPublisher } from './components/settings/TrustedB
 import { ModelCapabilityBadges } from './components/settings/ModelCapabilityIcons';
 import { SystemEngineView } from './components/settings/SystemEngineView';
 import { LocalModelsView } from './components/settings/LocalModelsView';
+import { ApiKeysView } from './components/settings/ApiKeysView';
+import { DownloadsPopover } from './components/settings/DownloadsPopover';
+import { AgentSkillsSection } from './components/settings/AgentSkillsSection';
+import type { AgentsMdSummary, SkillSummary } from './utils/slashCommandMatch';
 import { type ModelPreferencesMap } from './components/settings/modelPreferencesClient';
 import { DiscoverModelDetailsPane } from './components/settings/DiscoverModelDetailsPane';
 import {
@@ -609,6 +613,8 @@ export default function SettingsApp() {
   
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModel[]>([]);
+  const localModelsRef = useRef<LocalModel[]>([]);
+  localModelsRef.current = localModels;
   const [activeDownloads, setActiveDownloads] = useState<DownloadProgress[]>([]);
   const [activeLocalModel, setActiveLocalModel] = useState<string>('');
   const [inlineGhostModel, setInlineGhostModel] = useState<string>('');
@@ -790,19 +796,6 @@ export default function SettingsApp() {
       filename: string;
       fullPath?: string;
     }> = [];
-
-    if (daemonHealth?.llama_cpp_version || daemonRunning) {
-      items.push({
-        id: 'llama-cpp-engine',
-        displayName: `llama.cpp-linux-x86_64-vulkan-avx2 (${daemonHealth?.llama_cpp_version || '2.67.0'})`,
-        sizeDisplay: '24.08 MB',
-        sizeBytes: 24 * 1024 * 1024,
-        isRuntime: true,
-        isLoaded: daemonRunning,
-        filename: 'llama.cpp-linux-x86_64-vulkan-avx2',
-        fullPath: localModelsDir
-      });
-    }
 
     localModels.forEach(m => {
       if (clearedCompleted.has(m.id)) return;
@@ -1012,6 +1005,8 @@ export default function SettingsApp() {
 
   const [localSystemPrompt, setLocalSystemPrompt] = useState<string>('');
   const [isPromptSaved, setIsPromptSaved] = useState<boolean>(false);
+  const [discoveredSkills, setDiscoveredSkills] = useState<SkillSummary[]>([]);
+  const [agentsMdDocs, setAgentsMdDocs] = useState<AgentsMdSummary[]>([]);
 
   useEffect(() => {
     const handleEvents = (event: MessageEvent) => {
@@ -1050,6 +1045,12 @@ export default function SettingsApp() {
         if (event.data.browserEngine !== undefined) {
           setBrowserEngine(event.data.browserEngine);
         }
+        if (Array.isArray(event.data.discoveredSkills)) {
+          setDiscoveredSkills(event.data.discoveredSkills);
+        }
+        if (Array.isArray(event.data.agentsMdDocs)) {
+          setAgentsMdDocs(event.data.agentsMdDocs);
+        }
       } else if (event.data.type === 'inlineGhostModelUpdated') {
         setInlineGhostModel(event.data.model);
       } else if (event.data.type === 'ghostTextToggled') {
@@ -1070,6 +1071,9 @@ export default function SettingsApp() {
           setActiveLocalModel('');
         } else {
           setActiveLocalModel(event.data.health.active_model);
+        }
+        if (event.data.health && localModelsRef.current.length === 0) {
+          vscodeApi?.postMessage({ command: 'getLocalModels' });
         }
       } else if (event.data.type === 'activeDownloads') {
         setActiveDownloads(event.data.downloads || []);
@@ -1099,6 +1103,9 @@ export default function SettingsApp() {
         if (daemonRunning) {
           vscodeApi.postMessage({ command: 'getDaemonHealth' });
           vscodeApi.postMessage({ command: 'getActiveDownloads' });
+          if (localModelsRef.current.length === 0) {
+            vscodeApi.postMessage({ command: 'getLocalModels' });
+          }
         }
       }, 1000);
     }
@@ -1116,6 +1123,7 @@ export default function SettingsApp() {
     const navTabs = [
       { id: 'Models', label: 'Models' },
       { id: 'System', label: 'System & Engine' },
+      { id: 'ApiKeys', label: 'API Keys' },
       { id: 'Account', label: 'Account' },
       { id: 'Agent', label: 'Agent' },
       { id: 'Notifications', label: 'Notifications' },
@@ -1131,6 +1139,8 @@ export default function SettingsApp() {
           return 'Manage active loaded models, browse local model cards, and explore unified model packs.';
         case 'System':
           return 'Inference daemon health, hardware acceleration telemetry, and models directory configuration.';
+        case 'ApiKeys':
+          return 'Generate secure API keys, manage bearer authentication, and get drop-in code for local models.';
         case 'Agent':
           return 'Configure agent execution, autonomous permissions, and model constitutions.';
         case 'Account':
@@ -1171,7 +1181,7 @@ export default function SettingsApp() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                     </svg>
                     {activeDownloads.length > 0 && (
-                      <span className="absolute -top-1 -right-1 flex h-3.5 min-w-3.5 px-1 items-center justify-center rounded-full bg-emerald-500 text-[9px] font-bold text-zinc-950 ring-1 ring-[#141416] shadow-sm animate-pulse">
+                      <span className="absolute -top-1 -right-1 flex h-3.5 min-w-3.5 px-1 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 font-mono text-[10px] font-bold ring-1 ring-[#141416]">
                         {activeDownloads.length}
                       </span>
                     )}
@@ -1334,7 +1344,7 @@ export default function SettingsApp() {
               >
                 <div className="pointer-events-none">
                   <h2 className="text-lg font-bold text-white tracking-wide">
-                    {activeTab === 'Discover' ? 'Discover Models' : activeTab === 'System' ? 'System & Engine' : activeTab === 'Customizations' ? 'Appearance' : activeTab}
+                    {activeTab === 'Discover' ? 'Discover Models' : activeTab === 'System' ? 'System & Engine' : activeTab === 'ApiKeys' ? 'API Keys' : activeTab === 'Customizations' ? 'Appearance' : activeTab}
                   </h2>
                   <p className="text-xs text-zinc-400 mt-0.5">{getTabDescription(activeTab)}</p>
                 </div>
@@ -1355,7 +1365,7 @@ export default function SettingsApp() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.75} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                     </svg>
                     {activeDownloads.length > 0 && (
-                      <span className="absolute -top-1 -right-1 flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-emerald-500 text-[9px] font-bold text-zinc-950 ring-2 ring-[#18181c] shadow-sm animate-pulse">
+                      <span className="absolute -top-1 -right-1 flex h-4 min-w-4 px-1 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 font-mono text-[10px] font-bold ring-2 ring-[#18181c]">
                         {activeDownloads.length}
                       </span>
                     )}
@@ -1377,319 +1387,40 @@ export default function SettingsApp() {
 
             {/* Floating Downloads Popover Tray */}
             {isDownloadsTrayOpen && (
-              <div
-                ref={downloadsTrayRef}
-                className={`absolute ${
-                  activeTab === 'Models' ? 'left-3 top-3' : 'right-6 top-16'
-                } w-[380px] max-h-[520px] bg-[#18181c] border border-white/10 rounded-2xl shadow-2xl z-50 flex flex-col overflow-hidden text-zinc-100 animate-in fade-in zoom-in-95 duration-150 backdrop-blur-md`}
-              >
-                {/* Tray Header */}
-                <div className="px-4 py-3 border-b border-white/5 flex items-center justify-between shrink-0 bg-[#141416]/50">
-                  <h3 className="text-sm font-semibold text-white tracking-wide">Downloads</h3>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => {
-                        setActiveTab('Discover');
-                        setIsDownloadsTrayOpen(false);
-                      }}
-                      className="p-1 text-zinc-400 hover:text-white rounded hover:bg-white/10 transition-colors cursor-pointer"
-                      title="Discover Models on Hub"
-                    >
-                      <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                      </svg>
-                    </button>
-                    <button
-                      onClick={() => setIsDownloadsTrayOpen(false)}
-                      className="p-1 text-zinc-400 hover:text-white rounded hover:bg-white/10 transition-colors cursor-pointer"
-                      title="Close"
-                    >
-                      <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Filter Downloads Search Box */}
-                <div className="p-3 border-b border-white/5 bg-[#18181c]">
-                  <div className="relative">
-                    <input
-                      type="text"
-                      value={downloadsFilterQuery}
-                      onChange={(e) => setDownloadsFilterQuery(e.target.value)}
-                      placeholder="Filter downloads..."
-                      className="w-full bg-zinc-900/90 border border-white/10 rounded-lg pl-3 pr-7 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-white/20 transition-all"
-                    />
-                    {downloadsFilterQuery && (
-                      <button
-                        onClick={() => setDownloadsFilterQuery('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 text-xs"
-                      >
-                        ×
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Scrollable Downloads List */}
-                <div className="flex-1 overflow-y-auto p-3 space-y-4">
-                  {/* Active Section */}
-                  {filteredActiveDownloads.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-400 uppercase tracking-wide">
-                        <span>Active</span>
-                        <span className="text-[10px] font-mono text-emerald-400 font-semibold">{filteredActiveDownloads.length}</span>
-                      </div>
-                      <div className="space-y-2">
-                        {filteredActiveDownloads.map((dl, i) => {
-                          const { speed, eta } = getSpeedAndEta(dl);
-                          const isDownloading = dl.status === 'downloading' || dl.status === 'starting';
-                          const isPaused = dl.status === 'paused';
-                          const isError = dl.status.includes('error');
-                          const isFinished = dl.status === 'finished';
-                          const downloadedGb = ((dl.downloaded_bytes || 0) / (1024 * 1024 * 1024)).toFixed(2);
-                          const totalGb = ((dl.total_bytes || 0) / (1024 * 1024 * 1024)).toFixed(2);
-                          const packFile = VERIFIED_IMAGE_PACKS.flatMap(p => p.files).find(f => f.filename === dl.model_name);
-                          const fallbackUrl = (dl as any).url || packFile?.url;
-
-                          return (
-                            <div key={i} className="bg-zinc-900/80 border border-white/5 p-2.5 rounded-xl space-y-2">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <svg className="w-4 h-4 text-emerald-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                    <rect x="4" y="8" width="16" height="12" rx="2" strokeWidth={1.5} />
-                                    <circle cx="9" cy="14" r="1.5" fill="currentColor" />
-                                    <circle cx="15" cy="14" r="1.5" fill="currentColor" />
-                                    <path d="M12 2v6M9 2h6" strokeWidth={1.5} strokeLinecap="round" />
-                                  </svg>
-                                  <span className="text-xs font-medium text-zinc-100 truncate" title={dl.model_name}>
-                                    {dl.model_name}
-                                  </span>
-                                </div>
-                                <div className="flex items-center gap-1 shrink-0">
-                                  {isDownloading && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setActiveDownloads(prev => prev.map(d => d.model_name === dl.model_name ? { ...d, status: 'paused', speed_display: '', speed_bytes_per_sec: 0, eta_seconds: undefined } : d));
-                                        vscodeApi?.postMessage({ command: 'controlDownload', filename: dl.model_name, action: 'pause' });
-                                      }}
-                                      className="p-1 text-zinc-400 hover:text-white rounded hover:bg-white/10 transition-colors"
-                                      title="Pause download"
-                                    >
-                                      <svg className="w-3 h-3" viewBox="0 0 24 24" fill="currentColor">
-                                        <rect x="6" y="4" width="4" height="16" rx="1" />
-                                        <rect x="14" y="4" width="4" height="16" rx="1" />
-                                      </svg>
-                                    </button>
-                                  )}
-                                  {(isPaused || isError) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setActiveDownloads(prev => prev.map(d => d.model_name === dl.model_name ? { ...d, status: 'starting' } : d));
-                                        vscodeApi?.postMessage({ command: 'controlDownload', filename: dl.model_name, action: 'retry', url: fallbackUrl });
-                                      }}
-                                      className={`p-1 rounded hover:bg-white/10 transition-colors ${isError ? 'text-amber-400 hover:text-amber-300' : 'text-emerald-400 hover:text-emerald-300'}`}
-                                      title={isError ? "Retry download" : "Resume download"}
-                                    >
-                                      {isError ? (
-                                        <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                                          <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
-                                        </svg>
-                                      ) : (
-                                        <svg className="w-3 h-3" viewBox="0 0 24 24" fill="currentColor">
-                                          <polygon points="5 3 19 12 5 21 5 3" />
-                                        </svg>
-                                      )}
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setDownloadConfirmDelete(dl)}
-                                    className="p-1 text-zinc-400 hover:text-rose-400 rounded hover:bg-rose-500/10 transition-colors"
-                                    title="Cancel and delete"
-                                  >
-                                    <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
-                                      <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                                    </svg>
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Progress Bar */}
-                              <div className="w-full bg-zinc-800 rounded-full h-1.5 overflow-hidden">
-                                <div
-                                  className={`h-full rounded-full transition-all duration-300 ${
-                                    isFinished ? 'bg-emerald-500' : isError ? 'bg-rose-500' : isPaused ? 'bg-amber-400' : 'bg-emerald-400'
-                                  }`}
-                                  style={{ width: `${Math.min(100, Math.max(0, dl.percent))}%` }}
-                                />
-                              </div>
-
-                              <div className="flex justify-between items-center text-[10px] font-mono text-zinc-400">
-                                <span>{dl.percent.toFixed(1)}% • {downloadedGb} GB / {totalGb} GB</span>
-                                <span>{speed || (isPaused ? 'Paused' : isError ? 'Interrupted (Click retry)' : isFinished ? 'Completed' : 'Connecting...')}{eta ? ` • ETA ${eta}` : ''}</span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Completed Section */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] font-semibold text-zinc-400 uppercase tracking-wide">
-                      <span>Completed</span>
-                      {filteredCompletedDownloads.length > 0 && (
-                        <button
-                          onClick={() => setClearedCompleted(prev => new Set([...prev, ...completedDownloadItems.map(item => item.id)]))}
-                          className="text-[11px] text-zinc-400 hover:text-white transition-colors cursor-pointer capitalize font-normal"
-                        >
-                          Clear
-                        </button>
-                      )}
-                    </div>
-
-                    {filteredCompletedDownloads.length === 0 && filteredActiveDownloads.length === 0 ? (
-                      <div className="py-8 text-center text-xs text-zinc-500">
-                        {downloadsFilterQuery ? 'No matching downloads.' : 'No downloads yet.'}
-                      </div>
-                    ) : (
-                      <div className="space-y-1">
-                        {filteredCompletedDownloads.map((item) => (
-                          <div
-                            key={item.id}
-                            className="group flex items-center justify-between gap-2.5 py-2 px-2 hover:bg-white/[0.04] rounded-xl transition-all"
-                          >
-                            {/* Left Icon */}
-                            <div className="text-zinc-400 shrink-0">
-                              {item.isRuntime ? (
-                                <svg className="w-4 h-4 text-zinc-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                  <rect x="4" y="4" width="16" height="16" rx="2" strokeWidth={1.5} />
-                                  <rect x="9" y="9" width="6" height="6" strokeWidth={1.5} />
-                                  <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3" strokeWidth={1.5} strokeLinecap="round" />
-                                </svg>
-                              ) : (
-                                <svg className="w-4 h-4 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                  <rect x="4" y="8" width="16" height="12" rx="2" strokeWidth={1.5} />
-                                  <circle cx="9" cy="14" r="1.5" fill="currentColor" />
-                                  <circle cx="15" cy="14" r="1.5" fill="currentColor" />
-                                  <path d="M12 2v6M9 2h6" strokeWidth={1.5} strokeLinecap="round" />
-                                </svg>
-                              )}
-                            </div>
-
-                            {/* Center Title & Subtitle */}
-                            <div className="min-w-0 flex-1">
-                              <div className="text-xs font-medium text-zinc-100 truncate" title={item.displayName}>
-                                {item.displayName}
-                              </div>
-                              <div className="text-[10px] text-zinc-400 flex items-center gap-1.5 mt-0.5 font-mono">
-                                <span>{item.isRuntime ? 'Download' : 'Model'}</span>
-                                <span>•</span>
-                                <span>{item.sizeDisplay}</span>
-                                {item.isLoaded && (
-                                  <>
-                                    <span>•</span>
-                                    <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                      Active
-                                    </span>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* Right Actions */}
-                            <div className="flex items-center gap-1 shrink-0">
-                              {!item.isRuntime && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (item.isLoaded) {
-                                      vscodeApi?.postMessage({ command: 'unloadLocalModel' });
-                                    } else {
-                                      handleQuickLoadModel(item.id);
-                                    }
-                                  }}
-                                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                                    item.isLoaded 
-                                      ? 'text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/15' 
-                                      : 'text-zinc-400 hover:text-white hover:bg-white/10'
-                                  }`}
-                                  title={item.isLoaded ? "Unload model" : "Load into Engine"}
-                                >
-                                  {item.isLoaded ? (
-                                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
-                                      <rect x="6" y="6" width="12" height="12" rx="1.5" />
-                                    </svg>
-                                  ) : (
-                                    <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
-                                      <polygon points="6 4 20 12 6 20 6 4" />
-                                    </svg>
-                                  )}
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  vscodeApi?.postMessage({
-                                    command: 'openFolder',
-                                    path: item.fullPath || localModelsDir
-                                  });
-                                }}
-                                className="p-1.5 text-zinc-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
-                                title="Show in file manager"
-                              >
-                                <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-                                  <path strokeLinecap="round" strokeLinejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-                                </svg>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setDownloadConfirmDelete({
-                                    model_name: item.displayName,
-                                    filename: item.filename,
-                                    downloaded_bytes: item.sizeBytes || 0,
-                                    total_bytes: item.sizeBytes || 0,
-                                    percent: 100,
-                                    status: 'finished'
-                                  } as any);
-                                }}
-                                className="p-1.5 text-zinc-400 hover:text-rose-400 rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
-                                title="Delete from disk"
-                              >
-                                <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor">
-                                  <circle cx="12" cy="12" r="1.5" />
-                                  <circle cx="12" cy="5" r="1.5" />
-                                  <circle cx="12" cy="19" r="1.5" />
-                                </svg>
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* Tray Footer */}
-                <div className="border-t border-white/5 px-4 py-2.5 bg-[#141416]/50 flex items-center justify-end">
-                  <button
-                    onClick={() => vscodeApi?.postMessage({ command: 'openFolder', path: localModelsDir })}
-                    className="text-xs text-zinc-400 hover:text-zinc-200 flex items-center gap-1.5 transition-colors cursor-pointer font-medium"
-                  >
-                    <span>Open downloads directory</span>
-                    <span className="text-xs">↗</span>
-                  </button>
-                </div>
-              </div>
+              <DownloadsPopover
+                trayRef={downloadsTrayRef}
+                activeTab={activeTab}
+                downloadsFilterQuery={downloadsFilterQuery}
+                setDownloadsFilterQuery={setDownloadsFilterQuery}
+                filteredActiveDownloads={filteredActiveDownloads}
+                filteredCompletedDownloads={filteredCompletedDownloads}
+                totalActiveCount={activeDownloads.filter(d => d.status !== 'finished').length}
+                totalCompletedCount={completedDownloadItems.length}
+                getSpeedAndEta={getSpeedAndEta}
+                resolveFallbackUrl={(filename, explicitUrl) => {
+                  const packFile = VERIFIED_IMAGE_PACKS.flatMap(p => p.files).find(f => f.filename === filename);
+                  return explicitUrl || packFile?.url;
+                }}
+                onPauseDownload={(filename) => {
+                  setActiveDownloads(prev => prev.map(d => d.model_name === filename ? { ...d, status: 'paused', speed_display: '', speed_bytes_per_sec: 0, eta_seconds: undefined } : d));
+                  vscodeApi?.postMessage({ command: 'controlDownload', filename, action: 'pause' });
+                }}
+                onRetryDownload={(filename, url) => {
+                  setActiveDownloads(prev => prev.map(d => d.model_name === filename ? { ...d, status: 'starting' } : d));
+                  vscodeApi?.postMessage({ command: 'controlDownload', filename, action: 'retry', url });
+                }}
+                onRequestDelete={(dl) => setDownloadConfirmDelete(dl as any)}
+                onClearCompleted={() => setClearedCompleted(prev => new Set([...prev, ...completedDownloadItems.map(item => item.id)]))}
+                onQuickLoadModel={(id) => handleQuickLoadModel(id)}
+                onUnloadModel={() => vscodeApi?.postMessage({ command: 'unloadLocalModel' })}
+                onOpenFolder={(targetPath) => vscodeApi?.postMessage({ command: 'openFolder', path: targetPath })}
+                localModelsDir={localModelsDir}
+                onOpenDiscover={() => {
+                  setActiveTab('Discover');
+                  setIsDownloadsTrayOpen(false);
+                }}
+                onClose={() => setIsDownloadsTrayOpen(false)}
+              />
             )}
 
             {/* Main Content Area: Full Discover Models View OR Standard Scrollable Container */}
@@ -2206,6 +1937,13 @@ export default function SettingsApp() {
 
         {activeTab === 'Agent' && (
           <div className="space-y-6">
+            <AgentSkillsSection
+              skills={discoveredSkills}
+              agentsMdDocs={agentsMdDocs}
+              onRefresh={() => vscodeApi?.postMessage({ command: 'refreshSkills' })}
+              onCreateSkill={() => vscodeApi?.postMessage({ command: 'createSkillTemplate' })}
+              onOpenFile={(filePath) => vscodeApi?.postMessage({ command: 'openFile', path: filePath, edit: true })}
+            />
             {/* 1. Local Agent System Instruction Editor */}
             <div className="glass-panel-dark rounded-2xl p-6">
               <div className="flex items-center justify-between mb-4">
@@ -2697,6 +2435,14 @@ export default function SettingsApp() {
             systemUpdateInfo={systemUpdateInfo}
             isCheckingUpdates={isCheckingUpdates}
             setIsCheckingUpdates={setIsCheckingUpdates}
+          />
+        )}
+
+        {activeTab === 'ApiKeys' && (
+          <ApiKeysView
+            vscodeApi={vscodeApi}
+            daemonRunning={daemonRunning}
+            localModels={localModels}
           />
         )}
 
