@@ -10,11 +10,14 @@ import { PlanReviewProvider } from './agent/PlanReviewProvider';
 import { PlanViewerProvider } from './agent/PlanViewerProvider';
 import { PlanCommentController } from './agent/PlanCommentController';
 import { InspectorProxy } from './agent/InspectorProxy';
+import { BrowserDriverService } from './agent/browser/BrowserDriverService';
 import { DaemonManager } from './agent/DaemonManager';
 import { WorkspacePreparer } from './agent/WorkspacePreparer';
 import { DevServerManager } from './agent/DevServerManager';
 import { DiffusionChatService, classifyDiffusionModel, inferDiffusionModality } from './agent/DiffusionChatService';
 import { compactConversationWithLlm } from './agent/ContextCompactionService';
+import { trimModelAndEngineMemory } from './agent/memoryTrimService';
+import { openAndHighlightEditorBlock } from './agent/editorBlockHighlight';
 import { resolveContextFilesContent } from './agent/ContextFileResolver';
 import {
   buildDaemonLoadPayload,
@@ -25,11 +28,14 @@ import {
 } from './agent/ModelPreferencesStore';
 import { RuntimeManagerService } from './agent/RuntimeManagerService';
 import { searchAtMentionCandidates } from './agent/workspaceFileSearch';
+import { buildLiveDateTimeLine } from './agent/systemDateContext';
+import type { UserQuestionPrompt, UserQuestionResponse } from './agent/tools/userQuestionTool';
 import {
   buildActivatedSkillsContext,
   discoverSkillsSnapshot,
   scaffoldSkillFile,
 } from './agent/skillsRegistry';
+import { readActiveTaskChecklist, resolveTaskFilePath } from './agent/tools/taskChecklistTool';
 
 import { IBrainCoordinator } from './types/shared';
 
@@ -55,6 +61,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private _pendingApprovals = new Map<string, (approved: boolean) => void>();
+  private _pendingQuestionResponses = new Map<string, (response: UserQuestionResponse | null) => void>();
   private _watchdog?: DiagnosticsWatchdog;
   private _isInspectorActive: boolean = false;
   private _inspectorProxy?: InspectorProxy;
@@ -341,6 +348,23 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
   ) {
     this._view = webviewView;
 
+    // Live bidirectional sync when the user edits .exovon/task.md or root task.md
+    const taskSaveWatcher = vscode.workspace.onDidSaveTextDocument((doc) => {
+      const normalized = doc.uri.fsPath.replace(/\\/g, '/').toLowerCase();
+      if (!normalized.endsWith('/.exovon/task.md') && !normalized.endsWith('/task.md')) return;
+      const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+      if (!wsRoot) return;
+      const snapshot = readActiveTaskChecklist(wsRoot);
+      if (snapshot) {
+        webviewView.webview.postMessage({
+          type: 'agentTaskList',
+          tasks: snapshot.tasks,
+          taskFilePath: snapshot.relativePath,
+        });
+      }
+    });
+    webviewView.onDidDispose(() => taskSaveWatcher.dispose());
+
     // Establish webview options
     const workspaceRoots = (vscode.workspace.workspaceFolders || []).map(f => f.uri);
     webviewView.webview.options = {
@@ -354,13 +378,18 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
     // Memory safety: clean up when webview is disposed (sidebar hidden/closed)
     webviewView.onDidDispose(() => {
       vscode.commands.executeCommand('setContext', 'exovonhubSidebarVisible', false);
-      // Reject all pending approvals to prevent leaked Promises
-      for (const [id, resolve] of this._pendingApprovals) {
+      this._activeOrchestrator?.cancel();
+      this._activeOrchestrator?.dispose();
+      this._activeOrchestrator = undefined;
+      // Unblock all suspended approval promises after orchestrator/terminal disposal
+      for (const [, resolve] of this._pendingApprovals) {
         resolve(false);
       }
       this._pendingApprovals.clear();
-      this._activeOrchestrator?.dispose();
-      this._activeOrchestrator = undefined;
+      for (const [, resolve] of this._pendingQuestionResponses) {
+        resolve(null);
+      }
+      this._pendingQuestionResponses.clear();
       this._view = undefined;
       
       this._watchdog?.dispose();
@@ -494,13 +523,22 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             this._activeOrchestrator.dispose();
             this._activeOrchestrator = undefined;
           }
+          for (const [, resolve] of this._pendingApprovals) {
+            resolve(false);
+          }
+          this._pendingApprovals.clear();
+          for (const [, resolve] of this._pendingQuestionResponses) {
+            resolve(null);
+          }
+          this._pendingQuestionResponses.clear();
+          await trimModelAndEngineMemory(this._brainCoordinator);
           webviewView.webview.postMessage({
             type: 'contextCleared',
             threadId: data.threadId,
             anchorMessageId: data.anchorMessageId,
-            text: 'Active model context has been reset for upcoming turns.'
+            text: 'Active model context has been reset and host RAM/KV caches trimmed for upcoming turns.'
           });
-          vscode.window.showInformationMessage('Exovon Engine: Active Context Cleared.');
+          vscode.window.showInformationMessage('Exovon Engine: Active Context & Cache Cleared.');
           break;
         }
 
@@ -598,6 +636,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
           });
 
           if (result.success) {
+            await trimModelAndEngineMemory(this._brainCoordinator);
             webviewView.webview.postMessage({
               type: 'contextPruned',
               threadId: data.threadId,
@@ -710,9 +749,21 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
             availableLocalModels,
             localModelsDirectory: config.get<string>('localModelsDirectory') || '~/.exovon/models',
             ctx_size: activeCtxSize,
+            autonomousMode: config.get<boolean>('autonomousMode') || false,
+            taskCompletionSounds: config.get<boolean>('taskCompletionSounds', true),
+            desktopNotifications: config.get<boolean>('desktopNotifications', false),
+            verboseThinkingLogs: config.get<boolean>('verboseThinkingLogs', true),
+            chatTheme: config.get<string>('chatTheme', 'glass'),
+            codeBlockFontSize: config.get<number>('codeBlockFontSize', 13),
+            microAnimations: config.get<boolean>('microAnimations', true),
             activeReasoningCapabilities: liveReasoningCaps,
             modelPreferences: loadAllModelPreferences(),
             discoveredSkills: skillsSnapshot.skills,
+            taskChecklist: (() => {
+              const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+              const snap = readActiveTaskChecklist(wsRoot);
+              return snap ? { tasks: snap.tasks, taskFilePath: snap.relativePath } : null;
+            })(),
             agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
               scope,
               filePath,
@@ -913,6 +964,7 @@ export class ExovonSidebarProvider implements vscode.WebviewViewProvider {
 
         case 'initiateAgent': {
           const { mode, prompt, contextFiles, threadId, messageId } = data;
+          let currentMessageId = messageId;
 
           const { isDiffusion } = classifyDiffusionModel(data.model || '', {
             modality: data.modality,
@@ -1094,21 +1146,19 @@ ${warningLines.join('\n')}
              finalPrompt = finalPrompt.replace('@problems', problemsContext);
           }
 
-          const workspaceLocationHeader = workspaceRoot
-            ? `Workspace Name: ${path.basename(workspaceRoot)}\nWorkspace Root (Absolute Path & Terminal CWD): ${workspaceRoot}`
-            : 'Workspace Root: None (No folder open)';
+          const liveTimeLine = buildLiveDateTimeLine();
+          const dynamicContextSections = [
+            activeFileContext.trim(),
+            diagnosticContext.trim(),
+            contextFilesContent.trim(),
+            activatedSkillsContent.trim(),
+          ].filter(Boolean);
 
-          const richPrompt = `
-[IDE WORKSPACE ACTIVE CONTEXT]
-${workspaceLocationHeader}
-${activeFileContext}
-${diagnosticContext}
-${contextFilesContent}
-${activatedSkillsContent}
-[/IDE WORKSPACE ACTIVE CONTEXT]
-
-Developer Action Request: "${finalPrompt}"
-`;
+          // Keep user message clean first for multi-turn KV prefix stability;
+          // Workspace root & daily date are already pinned in static System Instruction.
+          const richPrompt = dynamicContextSections.length > 0
+            ? `${finalPrompt}\n\n[IDE WORKSPACE ACTIVE CONTEXT]\n${liveTimeLine}\n${dynamicContextSections.join('\n\n')}\n[/IDE WORKSPACE ACTIVE CONTEXT]`
+            : `${finalPrompt}\n\n[${liveTimeLine}]`;
 
           // Clean up old orchestrator to prevent MCP router memory leaks (B6)
           if (this._activeOrchestrator) {
@@ -1118,19 +1168,11 @@ Developer Action Request: "${finalPrompt}"
           // Initialize orchestrator with Webview messaging bridge
           const orchestrator = new AgentOrchestrator(
             async (command: string) => {
-              // Setup pending approval promise
+              // Wait for user decision or explicit cancellation without silently auto-rejecting
               return new Promise<boolean>((resolve) => {
                 const approvalId = `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-                
-                // Add 120s timeout (BUG-3)
-                const timeout = setTimeout(() => {
-                  this._pendingApprovals.delete(approvalId);
-                  webviewView.webview.postMessage({ type: 'agentLog', text: `Approval timed out after 120 seconds.`, logType: 'warning' });
-                  resolve(false);
-                }, 120000);
 
                 this._pendingApprovals.set(approvalId, (approved: boolean) => {
-                  clearTimeout(timeout);
                   resolve(approved);
                 });
 
@@ -1145,17 +1187,9 @@ Developer Action Request: "${finalPrompt}"
             async (fileChange: { type: 'modify' | 'create' | 'delete'; path: string; details: string }) => {
               return new Promise<boolean>((resolve) => {
                 const approvalId = `file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-                
-                // Add 120s timeout (BUG-3)
-                const timeout = setTimeout(() => {
-                  this._pendingApprovals.delete(approvalId);
-                  webviewView.webview.postMessage({ type: 'agentLog', text: `File approval timed out after 120 seconds.`, logType: 'warning' });
-                  resolve(false);
-                }, 120000);
 
                 this._pendingApprovals.set(approvalId, (approved: boolean) => {
-                   clearTimeout(timeout);
-                   resolve(approved);
+                  resolve(approved);
                 });
 
                 // Ask Webview for approval
@@ -1169,27 +1203,47 @@ Developer Action Request: "${finalPrompt}"
               });
             },
             (update) => {
-              if (update.type === 'complete') {
-                webviewView.webview.postMessage({ type: 'agentComplete', messageId });
+              if (update.type === 'midTurnDispatched') {
+                const previousMessageId = currentMessageId;
+                currentMessageId = update.nextMessageId || currentMessageId;
+                webviewView.webview.postMessage({
+                  type: 'agentMidTurnDispatched',
+                  previousMessageId,
+                  nextMessageId: currentMessageId,
+                  ids: update.ids || [],
+                  items: update.items || [],
+                });
+              } else if (update.type === 'turnDiffSummary' && update.turnDiff) {
+                webviewView.webview.postMessage({
+                  type: 'agentTurnDiff',
+                  messageId: currentMessageId,
+                  turnDiff: update.turnDiff,
+                });
+              } else if (update.type === 'complete') {
+                webviewView.webview.postMessage({ type: 'agentComplete', messageId: currentMessageId });
+                if (vscode.workspace.getConfiguration('exovonhub').get<boolean>('desktopNotifications', false)) {
+                  vscode.window.showInformationMessage('Astrolabe agent finished the current task.');
+                }
                 // We keep _activeOrchestrator alive here so the user can still interact with speculative diffs
                 this._pendingApprovals.clear();
+                this._pendingQuestionResponses.clear();
               } else if (update.type === 'cancelled') {
-                webviewView.webview.postMessage({ type: 'agentCancelled', messageId, text: update.text });
+                webviewView.webview.postMessage({ type: 'agentCancelled', messageId: currentMessageId, text: update.text });
               } else if (update.type === 'reasoning') {
-                webviewView.webview.postMessage({ type: 'agentReasoning', text: update.text, messageId });
+                webviewView.webview.postMessage({ type: 'agentReasoning', text: update.text, messageId: currentMessageId });
               } else if (update.type === 'answerChunk') {
-                webviewView.webview.postMessage({ type: 'agentAnswerChunk', text: update.text, messageId });
+                webviewView.webview.postMessage({ type: 'agentAnswerChunk', text: update.text, messageId: currentMessageId });
               } else if (update.type === 'promptProgress') {
                 webviewView.webview.postMessage({ 
                   type: 'agentPromptProgress', 
                   promptTokens: update.promptTokens, 
                   promptProcessed: update.promptProcessed, 
-                  messageId 
+                  messageId: currentMessageId 
                 });
               } else if (update.type === 'diffusionProgress') {
                 webviewView.webview.postMessage({
                   type: 'diffusionProgress',
-                  messageId,
+                  messageId: currentMessageId,
                   modality: update.mediaType,
                   step: update.step,
                   totalSteps: update.totalSteps,
@@ -1198,7 +1252,9 @@ Developer Action Request: "${finalPrompt}"
                   elapsedSecs: update.elapsedSecs
                 });
               } else if (update.type === 'metrics') {
-                webviewView.webview.postMessage({ type: 'agentMetrics', metrics: update.metrics, messageId });
+                webviewView.webview.postMessage({ type: 'agentMetrics', metrics: update.metrics, messageId: currentMessageId });
+              } else if (update.type === 'telemetry') {
+                webviewView.webview.postMessage({ type: 'agentTelemetry', telemetry: update.telemetry, messageId: currentMessageId });
               } else if (update.type === 'finalAnswer') {
                 if (update.generatedMedia?.savedPath) {
                   this._ensureResourceRoot(webviewView.webview, path.dirname(update.generatedMedia.savedPath));
@@ -1206,17 +1262,17 @@ Developer Action Request: "${finalPrompt}"
                   webviewView.webview.postMessage({
                     type: 'agentFinalAnswer',
                     text: update.text,
-                    messageId,
+                    messageId: currentMessageId,
                     generatedMediaUrl,
                     generatedMediaType: update.generatedMedia.mediaType,
                     generatedMediaMime: update.generatedMedia.mimeType,
                     savedPath: update.generatedMedia.savedPath
                   });
                 } else {
-                  webviewView.webview.postMessage({ type: 'agentFinalAnswer', text: update.text, messageId });
+                  webviewView.webview.postMessage({ type: 'agentFinalAnswer', text: update.text, messageId: currentMessageId });
                 }
               } else if (update.type === 'log') {
-                webviewView.webview.postMessage({ type: 'agentLog', text: update.text, logType: update.logType, messageId });
+                webviewView.webview.postMessage({ type: 'agentLog', text: update.text, logType: update.logType, messageId: currentMessageId });
               } else if (update.type === 'toolPreparing') {
                 webviewView.webview.postMessage({
                   type: 'agentToolPreparing',
@@ -1224,23 +1280,30 @@ Developer Action Request: "${finalPrompt}"
                   toolName: update.toolName,
                   partialTarget: update.partialTarget,
                   bytesStreamed: update.bytesStreamed,
-                  messageId,
+                  messageId: currentMessageId,
                 });
               } else if (update.type === 'toolStart') {
-                webviewView.webview.postMessage({ type: 'agentToolStart', toolId: update.toolId, toolName: update.toolName, toolArgs: update.toolArgs, messageId });
+                webviewView.webview.postMessage({ type: 'agentToolStart', toolId: update.toolId, toolName: update.toolName, toolArgs: update.toolArgs, messageId: currentMessageId });
               } else if (update.type === 'agentToolComplete') {
-                webviewView.webview.postMessage({ type: 'agentToolComplete', toolId: update.toolId, toolStatus: update.toolStatus, toolOutput: update.toolOutput, messageId });
+                webviewView.webview.postMessage({ type: 'agentToolComplete', toolId: update.toolId, toolStatus: update.toolStatus, toolOutput: update.toolOutput, messageId: currentMessageId });
               } else if (update.type === 'checkpointCreated') {
-                webviewView.webview.postMessage({ type: 'checkpointCreated', checkpoint: update.checkpoint, checkpointId: update.checkpointId, messageId });
+                webviewView.webview.postMessage({ type: 'checkpointCreated', checkpoint: update.checkpoint, checkpointId: update.checkpointId, messageId: currentMessageId });
               } else if (update.type === 'checkpointRollbackComplete') {
-                webviewView.webview.postMessage({ type: 'checkpointRollbackComplete', checkpoint: update.checkpoint, text: update.text, messageId });
+                webviewView.webview.postMessage({ type: 'checkpointRollbackComplete', checkpoint: update.checkpoint, text: update.text, messageId: currentMessageId });
               } else if (update.type === 'plan') {
-                webviewView.webview.postMessage({ type: 'agentPlanUpdate', planSteps: update.planSteps, messageId });
+                webviewView.webview.postMessage({ type: 'agentPlanUpdate', planSteps: update.planSteps, messageId: currentMessageId });
+              } else if (update.type === 'taskList') {
+                webviewView.webview.postMessage({
+                  type: 'agentTaskList',
+                  tasks: update.tasks || [],
+                  taskFilePath: update.taskFilePath || '.exovon/task.md',
+                  messageId: currentMessageId,
+                });
               } else if (update.type === 'planReview') {
                 // Send plan to webview for user review
                 const planMarkdown = (update as any).planMarkdown || '';
                 const planTitle = (update as any).title;
-                webviewView.webview.postMessage({ type: 'planReview', planMarkdown, title: planTitle, messageId });
+                webviewView.webview.postMessage({ type: 'planReview', planMarkdown, title: planTitle, messageId: currentMessageId });
                 // Open the rich rendered implementation plan in a dedicated editor tab!
                 PlanViewerProvider.createOrShow(this._context, planMarkdown, this._activeOrchestrator, planTitle);
 
@@ -1274,9 +1337,9 @@ Developer Action Request: "${finalPrompt}"
                 webviewView.webview.postMessage({ type: 'agentPlanResolved', approved: (update as any).approved });
               } else if (update.type === ('diffs' as any)) {
                 const diffsPayload = JSON.parse(update.text || '[]');
-                webviewView.webview.postMessage({ type: 'agentSpeculativeDiffs', diffs: diffsPayload, messageId });
+                webviewView.webview.postMessage({ type: 'agentSpeculativeDiffs', diffs: diffsPayload, messageId: currentMessageId });
               } else if (update.type === 'usage') {
-                webviewView.webview.postMessage({ type: 'agentUsage', totalTokens: update.totalTokens, messageId });
+                webviewView.webview.postMessage({ type: 'agentUsage', totalTokens: update.totalTokens, messageId: currentMessageId });
               } else if (update.type === 'contextAutoCompacted') {
                 webviewView.webview.postMessage({
                   type: 'agentContextCompacted',
@@ -1285,19 +1348,32 @@ Developer Action Request: "${finalPrompt}"
                   savedTokens: update.savedTokens,
                   maxContextTokens: update.maxContextTokens,
                   text: update.text,
-                  messageId
+                  messageId: currentMessageId
                 });
               } else if (update.type === ('chat' as any)) {
-                webviewView.webview.postMessage({ type: 'agentChat', text: update.text, messageId });
+                webviewView.webview.postMessage({ type: 'agentChat', text: update.text, messageId: currentMessageId });
               } else if (update.type === ('preemptingQueue' as any)) {
-                webviewView.webview.postMessage({ type: 'agentPreemptingQueue', messageId });
+                webviewView.webview.postMessage({ type: 'agentPreemptingQueue', messageId: currentMessageId });
               } else if (update.type === ('agentFocusNodes' as any)) {
-                webviewView.webview.postMessage({ type: 'agentFocusNodes', nodeIds: (update as any).nodeIds, messageId });
+                webviewView.webview.postMessage({ type: 'agentFocusNodes', nodeIds: (update as any).nodeIds, messageId: currentMessageId });
               }
             },
             this._brainCoordinator,
             this._context,
-            () => this._authService ? (this._authService.getToken() || null) : null
+            () => this._authService ? (this._authService.getToken() || null) : null,
+            async (prompt: UserQuestionPrompt) => {
+              return new Promise<UserQuestionResponse | null>((resolve) => {
+                this._pendingQuestionResponses.set(prompt.questionId, (resp) => {
+                  resolve(resp);
+                });
+                webviewView.webview.postMessage({
+                  type: 'userQuestionRequested',
+                  questionId: prompt.questionId,
+                  prompt,
+                  messageId: currentMessageId,
+                });
+              });
+            }
           );
 
           this._activeOrchestrator = orchestrator;
@@ -1371,14 +1447,85 @@ Developer Action Request: "${finalPrompt}"
           break;
         }
 
+        case 'enqueueMidTurnMessage': {
+          const item = data.item;
+          if (!item || !item.id || !this._activeOrchestrator?.isExecuting) break;
+          const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          const ctxFiles = Array.isArray(item.contextFiles) ? item.contextFiles.map(String) : [];
+          const skills = Array.isArray(item.skills) ? item.skills.map(String) : [];
+          const resolvedCtx = await resolveContextFilesContent(wsRoot, ctxFiles);
+          const skillsSnap = discoverSkillsSnapshot(wsRoot);
+          const resolvedSkills = buildActivatedSkillsContext(skillsSnap.skills, skills, String(item.prompt || ''));
+          const extras = [resolvedCtx, resolvedSkills].filter(Boolean).join('\n');
+          this._activeOrchestrator.enqueueMidTurnMessage({
+            id: String(item.id),
+            prompt: String(item.prompt || ''),
+            richPrompt: extras ? `${extras}\n\n${String(item.prompt || '')}` : String(item.prompt || ''),
+            images: Array.isArray(item.images) ? item.images : undefined,
+            contextFiles: ctxFiles,
+            skills,
+          });
+          break;
+        }
+
+        case 'removeMidTurnMessage': {
+          if (data.id && this._activeOrchestrator) {
+            this._activeOrchestrator.removeMidTurnMessage(String(data.id));
+          }
+          break;
+        }
+
+        case 'editMidTurnMessage': {
+          if (data.id && typeof data.promptText === 'string' && this._activeOrchestrator) {
+            this._activeOrchestrator.editMidTurnMessage(String(data.id), data.promptText);
+          }
+          break;
+        }
+
+        case 'clearMidTurnQueue': {
+          this._activeOrchestrator?.clearMidTurnQueue();
+          break;
+        }
+
         case 'cancelAgent': {
           DiffusionChatService.cancelActive();
           if (this._activeOrchestrator) {
             this._activeOrchestrator.cancel();
-            // A5: Keep orchestrator alive so user can still accept/reject diffs after cancel
-            this._pendingApprovals.clear();
           }
+          // Unblock any suspended approval callback after cancel() marks orchestrator/terminal cancelled
+          for (const [, resolve] of this._pendingApprovals) {
+            resolve(false);
+          }
+          this._pendingApprovals.clear();
+          for (const [, resolve] of this._pendingQuestionResponses) {
+            resolve(null);
+          }
+          this._pendingQuestionResponses.clear();
+          for (const [, resolve] of this._pendingQuestionResponses) {
+            resolve(null);
+          }
+          this._pendingQuestionResponses.clear();
           webviewView.webview.postMessage({ type: 'agentCancelled' });
+          break;
+        }
+
+        case 'respondToUserQuestion': {
+          const qId = String(data.questionId || '');
+          const resolveQ = this._pendingQuestionResponses.get(qId);
+          const response: UserQuestionResponse = {
+            cancelled: Boolean(data.cancelled),
+            answers: Array.isArray(data.answers) ? data.answers : [],
+          };
+          if (resolveQ) {
+            this._pendingQuestionResponses.delete(qId);
+            resolveQ(response);
+          }
+          webviewView.webview.postMessage({
+            type: 'userQuestionResolved',
+            questionId: qId,
+            cancelled: response.cancelled,
+            answers: response.answers,
+          });
           break;
         }
 
@@ -1401,6 +1548,29 @@ Developer Action Request: "${finalPrompt}"
         case 'reviewPlanAgain': {
           const planMarkdown = this._planReviewProvider?.getPlan() || '';
           PlanViewerProvider.createOrShow(this._context, planMarkdown, this._activeOrchestrator);
+          break;
+        }
+
+        case 'openPlan': {
+          let planMarkdown = typeof data.planMarkdown === 'string' ? data.planMarkdown : '';
+          const planTitle = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : undefined;
+          if (!planMarkdown.trim()) {
+            planMarkdown = this._planReviewProvider?.getPlan() || '';
+          }
+          if (!planMarkdown.trim()) {
+            try {
+              const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+              if (wsRoot) {
+                const activePlanPath = path.join(wsRoot, '.exovon', 'plans', 'Implementation_Plan.md');
+                if (fs.existsSync(activePlanPath)) {
+                  planMarkdown = fs.readFileSync(activePlanPath, 'utf8');
+                }
+              }
+            } catch {
+              // ignore disk fallback failure
+            }
+          }
+          PlanViewerProvider.createOrShow(this._context, planMarkdown, this._activeOrchestrator, planTitle);
           break;
         }
 
@@ -1434,10 +1604,13 @@ Developer Action Request: "${finalPrompt}"
         }
 
         case 'updateAutonomousMode': {
-          const { value } = data;
+          const enabled = Boolean(data.value);
           const config = vscode.workspace.getConfiguration('exovonhub');
-          await config.update('autonomousMode', value, vscode.ConfigurationTarget.Global);
-          vscode.window.showInformationMessage(`Exovon Autopilot Mode set to: ${value ? 'Fully Autonomous' : 'Review/Approval Required'}`);
+          await config.update('autonomousMode', enabled, vscode.ConfigurationTarget.Global);
+          webviewView.webview.postMessage({ type: 'autonomousModeUpdated', value: enabled });
+          vscode.window.showInformationMessage(
+            `Exovon Command Policy: ${enabled ? 'Safe Auto (auto-runs non-sensitive commands; blocks destructive ones)' : 'Ask Permission for Terminal Commands'}`
+          );
           break;
         }
 
@@ -1682,6 +1855,55 @@ Developer Action Request: "${finalPrompt}"
           break;
         }
 
+        case 'openTurnFileDiff': {
+          const file = data.file;
+          if (file?.beforePath && file?.afterPath) {
+            const label = file.baseName || path.basename(String(file.relativePath || 'file'));
+            const beforeUri = vscode.Uri.file(String(file.beforePath));
+            const afterUri = vscode.Uri.file(String(file.afterPath));
+            vscode.commands.executeCommand(
+              'vscode.diff',
+              beforeUri,
+              afterUri,
+              `${label} (Turn Changes: +${file.addedLines ?? 0} -${file.deletedLines ?? 0})`,
+              { preview: false, preserveFocus: false },
+            );
+          }
+          break;
+        }
+
+        case 'reviewTurnDiffs': {
+          const files = Array.isArray(data.files) ? data.files : [];
+          if (files.length > 0) {
+            const first = files[0];
+            if (first?.beforePath && first?.afterPath) {
+              const label = first.baseName || path.basename(String(first.relativePath || 'file'));
+              vscode.commands.executeCommand(
+                'vscode.diff',
+                vscode.Uri.file(String(first.beforePath)),
+                vscode.Uri.file(String(first.afterPath)),
+                `${label} (Turn Changes: +${first.addedLines ?? 0} -${first.deletedLines ?? 0})`,
+                { preview: false, preserveFocus: false },
+              );
+            }
+          }
+          break;
+        }
+
+        case 'openTaskFile': {
+          const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+          if (wsRoot) {
+            const target = data.filePath
+              ? (path.isAbsolute(data.filePath) ? data.filePath : path.resolve(wsRoot, data.filePath))
+              : resolveTaskFilePath(wsRoot).fullPath;
+            if (fs.existsSync(target)) {
+              const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(target));
+              await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.One });
+            }
+          }
+          break;
+        }
+
         case 'openFile': {
           const rawTarget = data.path || data.filePath;
           if (rawTarget) {
@@ -1690,7 +1912,7 @@ Developer Action Request: "${finalPrompt}"
             const fileUri = vscode.Uri.file(fullPath);
             const lowerPath = fullPath.toLowerCase();
 
-            if (!data.edit && (lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown'))) {
+            if (!data.edit && !data.lineInfo && !data.startLine && (lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown'))) {
               try {
                 const mdExt = vscode.extensions.getExtension('vscode.markdown-language-features');
                 if (mdExt && !mdExt.isActive) {
@@ -1705,8 +1927,14 @@ Developer Action Request: "${finalPrompt}"
                 preview: false
               }).then(undefined, () => {
                 vscode.commands.executeCommand('markdown.showPreview', fileUri).then(undefined, () => {
-                  vscode.workspace.openTextDocument(fullPath).then(doc => {
-                    vscode.window.showTextDocument(doc, { preview: false });
+                  openAndHighlightEditorBlock({
+                    filePath: fullPath,
+                    startLine: data.startLine,
+                    endLine: data.endLine,
+                    lineInfo: data.lineInfo,
+                    isEdit: Boolean(data.edit),
+                    preserveFocus: false,
+                    autoClearMs: 10000,
                   });
                 });
               });
@@ -1721,20 +1949,33 @@ Developer Action Request: "${finalPrompt}"
               break;
             }
 
-            vscode.workspace.openTextDocument(fullPath).then(doc => {
-               vscode.window.showTextDocument(doc, { preview: false });
-            }, (e: any) => {
-               vscode.commands.executeCommand('vscode.open', fileUri).then(undefined, () => {
-                 vscode.window.showErrorMessage(`Failed to open file: ${rawTarget}`);
-               });
-            });
+            try {
+              const opened = await openAndHighlightEditorBlock({
+                filePath: fullPath,
+                startLine: data.startLine,
+                endLine: data.endLine,
+                lineInfo: data.lineInfo,
+                isEdit: Boolean(data.edit),
+                preserveFocus: false,
+                autoClearMs: 10000,
+              });
+              if (!opened) {
+                vscode.commands.executeCommand('vscode.open', fileUri).then(undefined, () => {
+                  vscode.window.showErrorMessage(`Failed to open file: ${rawTarget}`);
+                });
+              }
+            } catch {
+              vscode.commands.executeCommand('vscode.open', fileUri).then(undefined, () => {
+                vscode.window.showErrorMessage(`Failed to open file: ${rawTarget}`);
+              });
+            }
           }
           break;
         }
 
         case 'openBrowserPreview': {
           if (data.url) {
-            vscode.commands.executeCommand('simpleBrowser.show', data.url);
+            void BrowserDriverService.getInstance().openOrNavigate(String(data.url), { preserveFocus: false });
           }
           break;
         }
@@ -1991,6 +2232,11 @@ Developer Action Request: "${finalPrompt}"
           webviewView.webview.postMessage({
             type: 'skillsUpdated',
             discoveredSkills: skillsSnapshot.skills,
+            taskChecklist: (() => {
+              const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+              const snap = readActiveTaskChecklist(wsRoot);
+              return snap ? { tasks: snap.tasks, taskFilePath: snap.relativePath } : null;
+            })(),
             agentsMdDocs: skillsSnapshot.agentsMdDocs.map(({ scope, filePath, relativePath }) => ({
               scope,
               filePath,

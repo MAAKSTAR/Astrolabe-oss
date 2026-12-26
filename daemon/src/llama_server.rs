@@ -195,6 +195,7 @@ impl LlamaServerEngine {
 
         let mut cmd = Command::new(&binary_path);
         cmd.args(&cli_args).env(lib_var, &lib_path);
+        apply_vulkan_apu_env(&mut cmd, &binary_path);
 
         let log_path = std::env::temp_dir().join("llama_server.log");
         let log_file = std::fs::OpenOptions::new()
@@ -440,6 +441,39 @@ impl Drop for LlamaServerEngine {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
     }
+}
+
+/// Apply verified Mesa RADV / Vulkan RDNA3 APU tuning env vars unless caller overrides them.
+fn apply_vulkan_apu_env(cmd: &mut Command, binary_path: &Path) {
+    let is_vulkan = binary_path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("vulkan");
+    if !is_vulkan {
+        return;
+    }
+    if std::env::var_os("GGML_VK_ALLOW_GRAPHICS_QUEUE").is_none() {
+        cmd.env("GGML_VK_ALLOW_GRAPHICS_QUEUE", "1");
+    }
+    if cfg!(target_os = "linux") && std::env::var_os("AMD_DEBUG").is_none() && has_amd_drm_gpu() {
+        cmd.env("AMD_DEBUG", "w64");
+    }
+}
+
+fn has_amd_drm_gpu() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            return false;
+        }
+        std::fs::read_to_string(entry.path().join("device/vendor"))
+            .map(|v| v.trim().eq_ignore_ascii_case("0x1002"))
+            .unwrap_or(false)
+    })
 }
 
 #[cfg(test)]

@@ -27,7 +27,18 @@ import {
 } from './openAiStreamHelpers';
 import { extractToolNameCalls, StreamingToolProgressTracker } from './streamingToolProgress';
 import { StateGraphCheckpointer, StateGraphCheckpoint } from './checkpoint/StateGraphCheckpointer';
+import { shouldCreateCheckpointForTool, FILE_MUTATING_TOOL_NAMES } from './checkpoint/checkpointSanitizer';
+import { ToolCallIdTracker } from './tools/toolCallPairing';
+import { TurnDiffTracker, type TurnDiffSummary } from './turnDiffTracker';
+import {
+  buildActiveTasksContext,
+  normalizeUpdateTasksArgs,
+  writeTaskChecklist,
+  type TaskChecklistItem,
+} from './tools/taskChecklistTool';
+import { normalizeMultiReplaceInput } from './tools/multiFileNormalizers';
 import { normalizeWorkspaceAgentPath, resolveSafeWorkspacePath } from './tools/workspacePath';
+import { extractToolContentArg, extractToolPathArg, parseLenientJsonArgs } from './tools/toolArgUtils';
 import { DiffusionChatService, classifyDiffusionModel, extractInitImage } from './DiffusionChatService';
 import { buildProjectMemoryIndex, queryProjectMemory, saveProjectMemorySession } from './ProjectMemoryService';
 import { getReasoningCapabilities, clampReasoningSelection, type DaemonReasoningCapabilities, type ReasoningCapabilities } from './reasoningCapabilities';
@@ -39,12 +50,57 @@ import {
   resolveEffectiveMaxContextTokens,
   shouldTriggerAutoCompaction,
 } from './autoCompaction';
+import { trimModelAndEngineMemory } from './memoryTrimService';
+import { clearEditorBlockHighlight, openAndHighlightEditorBlock } from './editorBlockHighlight';
+import {
+  ASK_USER_ALIASES,
+  ASK_USER_DECLARATION,
+  ASK_USER_REGISTRY_ENTRY,
+  formatUserQuestionToolResult,
+  normalizeAskUserArgs,
+  type UserQuestionPrompt,
+  type UserQuestionResponse,
+} from './tools/userQuestionTool';
 import {
   buildAgentsMdContext,
   buildSkillsCatalogContext,
   discoverSkillsSnapshot,
   executeUseSkillTool,
 } from './skillsRegistry';
+import { buildLiveDateTimeLine, buildSystemDateContext } from './systemDateContext';
+import { LiveEditorWriter } from './LiveEditorWriter';
+import { StreamingFileWriteObserver } from './tools/streamingFileArgs';
+import { BrowserDriverService } from './browser/BrowserDriverService';
+import { LiveTelemetrySnapshot, LiveTelemetryTracker } from './liveTelemetry';
+import {
+  BROWSER_DRIVER_TOOL_NAMES,
+  EXTRA_TOOL_REGISTRY_ENTRIES,
+  MULTI_FILE_AND_BROWSER_ALIASES,
+  MULTI_FILE_AND_BROWSER_DECLARATIONS,
+  executeBrowserToolWithMedia,
+} from './tools/browserAndMultiToolDefs';
+import {
+  VERIFY_INSPECT_ALIASES,
+  VERIFY_INSPECT_DECLARATIONS,
+  VERIFY_INSPECT_REGISTRY_ENTRIES,
+  VERIFY_INSPECT_TOOL_NAMES,
+  runCaptureAppWindow,
+  runInspectImage,
+  runVerifyHttpService,
+} from './tools/verifyAndInspectTools';
+import {
+  EXTENSION_MARKETPLACE_ALIASES,
+  EXTENSION_MARKETPLACE_DECLARATIONS,
+  EXTENSION_MARKETPLACE_REGISTRY_ENTRIES,
+  installExtensionById,
+  isValidExtensionId,
+  listInstalledExtensions,
+  searchOpenVsxExtensions,
+} from './tools/extensionMarketplaceTools';
+import { canModelAcceptVision } from './browser/browserScreenshotHelper';
+import { budgetToolResponsePayload } from './tools/toolOutputBudget';
+import { partitionToolCallsForExecution } from './tools/parallelToolExecution';
+import { ToolLoopGuard } from './tools/toolLoopGuard';
 
 let GoogleGenAIClass: any = null;
 
@@ -77,8 +133,19 @@ export interface PlanStep {
   status: 'pending' | 'running' | 'success' | 'failed';
 }
 
+export interface MidTurnQueuedItem {
+  id: string;
+  prompt: string;
+  richPrompt?: string;
+  images?: string[];
+  contextFiles?: string[];
+  skills?: string[];
+}
+
 export interface AgentUpdate {
-  type: 'log' | 'toolPreparing' | 'toolStart' | 'agentToolComplete' | 'complete' | 'cancelled' | 'plan' | 'reasoning' | 'answerChunk' | 'finalAnswer' | 'planReview' | 'diffs' | 'usage' | 'chat' | 'preemptingQueue' | 'agentFocusNodes' | 'promptProgress' | 'diffusionProgress' | 'metrics' | 'checkpointCreated' | 'checkpointRollbackComplete' | 'contextAutoCompacted';
+  type: 'log' | 'toolPreparing' | 'toolStart' | 'agentToolComplete' | 'complete' | 'cancelled' | 'plan' | 'taskList' | 'reasoning' | 'answerChunk' | 'finalAnswer' | 'planReview' | 'diffs' | 'turnDiffSummary' | 'usage' | 'chat' | 'preemptingQueue' | 'agentFocusNodes' | 'promptProgress' | 'diffusionProgress' | 'metrics' | 'telemetry' | 'checkpointCreated' | 'checkpointRollbackComplete' | 'contextAutoCompacted' | 'midTurnDispatched';
+  tasks?: TaskChecklistItem[];
+  taskFilePath?: string;
   text?: string;
   logType?: string;
   streamToolKey?: string;
@@ -104,12 +171,17 @@ export interface AgentUpdate {
   mediaType?: 'image' | 'video';
   generatedMedia?: { savedPath: string; mediaType: 'image' | 'video'; mimeType?: string };
   metrics?: any;
+  telemetry?: LiveTelemetrySnapshot;
   checkpoint?: StateGraphCheckpoint;
   checkpointId?: string;
   beforeTokens?: number;
   afterTokens?: number;
   savedTokens?: number;
+  turnDiff?: TurnDiffSummary;
   maxContextTokens?: number;
+  ids?: string[];
+  items?: MidTurnQueuedItem[];
+  nextMessageId?: string;
 }
 
 export class AgentOrchestrator {
@@ -132,6 +204,28 @@ export class AgentOrchestrator {
   private initialPromptCheckpointId: string | null = null;
   private currentThreadId: string = 'default_thread';
   private allSessionMessages: any[] = [];
+  private _midTurnQueue: MidTurnQueuedItem[] = [];
+  private liveEditorWriter: LiveEditorWriter = new LiveEditorWriter();
+  private liveTelemetry: LiveTelemetryTracker = new LiveTelemetryTracker();
+  private lastTelemetryEmitMs: number = 0;
+  private lastTelemetryPhase: string = 'idle';
+  private _activeSubOrchestrators: Set<AgentOrchestrator> = new Set();
+  private _lastModelName: string = '';
+
+  private emitTelemetry(force: boolean = false): void {
+    const now = Date.now();
+    const snap = this.liveTelemetry.getSnapshot(now);
+    const phaseChanged = snap.phase !== this.lastTelemetryPhase;
+    if (!force && !phaseChanged && now - this.lastTelemetryEmitMs < 120) {
+      return;
+    }
+    this.lastTelemetryEmitMs = now;
+    this.lastTelemetryPhase = snap.phase;
+    this.onUpdate({
+      type: 'telemetry',
+      telemetry: snap,
+    });
+  }
 
   constructor(
     private approvalCallback: (command: string) => Promise<boolean>,
@@ -139,7 +233,8 @@ export class AgentOrchestrator {
     private rawOnUpdate: (update: AgentUpdate) => void,
     brainCoordinator?: IBrainCoordinator,
     private context?: vscode.ExtensionContext,
-    private authDelegate?: () => string | null
+    private authDelegate?: () => string | null,
+    private userQuestionCallback?: (prompt: UserQuestionPrompt) => Promise<UserQuestionResponse | null>
   ) {
     this.fsTools = new FileSystemTools();
     this.brainCoordinator = brainCoordinator;
@@ -150,21 +245,11 @@ export class AgentOrchestrator {
       this.checkpointer = new StateGraphCheckpointer(this.fsTools.getWorkspaceRoot(), storageDir);
     }
 
-    // Dynamic approval callback with strict whitelist for autonomous mode
-    this.terminalTools = new TerminalTools(async (cmd: string) => {
-      const config = vscode.workspace.getConfiguration('exovonhub');
-      const isAutonomous = config.get<boolean>('autonomousMode') || false;
-      
-      const firstWord = cmd.trim().split(/\s+/)[0].toLowerCase();
-      const whitelist = ['npm', 'node', 'cat', 'ls', 'grep', 'git', 'echo', 'mkdir', 'touch', 'npx', 'tsc', 'python', 'python3', 'pip'];
-      const isWhitelisted = whitelist.includes(firstWord) && !cmd.includes('|') && !cmd.includes('&&') && !cmd.includes(';') && !cmd.includes('`') && !cmd.includes('$') && !cmd.includes('\n') && !cmd.includes('<') && !cmd.includes('>');
-
-      if (isAutonomous && isWhitelisted) {
-        this.onUpdate({ type: 'log', text: `[AUTO-APPROVED] Shell execution: "${cmd}"`, logType: 'info' });
-        return true;
-      }
-      return this.approvalCallback(cmd);
-    });
+    // Dynamic approval callback: safe auto-mode runs non-sensitive commands automatically while keeping destructive commands blocked
+    this.terminalTools = new TerminalTools(
+      async (cmd: string) => this.approvalCallback(cmd),
+      () => Boolean(vscode.workspace.getConfiguration('exovonhub').get<boolean>('autonomousMode')),
+    );
   }
 
   public getCheckpointer(): StateGraphCheckpointer | undefined {
@@ -202,61 +287,16 @@ export class AgentOrchestrator {
     return res;
   }
 
-  private static activeDecorations: vscode.TextEditorDecorationType[] = [];
-
   private async revealFileInEditor(relPath: string, startLine?: number, endLine?: number, isEdit: boolean = false): Promise<void> {
     try {
-      const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-      const cleanRel = workspaceRoot ? normalizeWorkspaceAgentPath(relPath, workspaceRoot) : relPath;
-      let fullPath = cleanRel;
-      if (workspaceRoot && !path.isAbsolute(cleanRel)) {
-        fullPath = path.join(workspaceRoot, cleanRel);
-      }
-      if (!fs.existsSync(fullPath)) {
-        return;
-      }
-
-      const docUri = vscode.Uri.file(fullPath);
-      const doc = await vscode.workspace.openTextDocument(docUri);
-      const editor = await vscode.window.showTextDocument(doc, {
-        viewColumn: vscode.ViewColumn.One,
-        preview: isEdit ? false : true,
-        preserveFocus: true
+      await openAndHighlightEditorBlock({
+        filePath: relPath,
+        startLine,
+        endLine,
+        isEdit,
+        preserveFocus: true,
+        autoClearMs: 7000,
       });
-
-      if (startLine !== undefined && !isNaN(Number(startLine))) {
-        const s = Math.max(0, Number(startLine) - 1);
-        const e = (endLine !== undefined && !isNaN(Number(endLine))) 
-          ? Math.max(s, Number(endLine) - 1) 
-          : s;
-        const lineCount = doc.lineCount;
-        const safeStart = Math.min(s, Math.max(0, lineCount - 1));
-        const safeEnd = Math.min(e, Math.max(0, lineCount - 1));
-        const endChar = doc.lineAt(safeEnd).text.length;
-        const range = new vscode.Range(safeStart, 0, safeEnd, endChar);
-
-        editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
-
-        // Apply visual highlight decoration to the lines read or edited
-        const decType = vscode.window.createTextEditorDecorationType({
-          backgroundColor: isEdit ? 'rgba(52, 211, 153, 0.16)' : 'rgba(56, 189, 248, 0.15)',
-          border: isEdit ? '1px solid rgba(52, 211, 153, 0.45)' : '1px solid rgba(56, 189, 248, 0.4)',
-          borderRadius: '4px',
-          isWholeLine: true
-        });
-
-        editor.setDecorations(decType, [range]);
-        AgentOrchestrator.activeDecorations.push(decType);
-
-        // Clear decoration after 4.5 seconds to leave editor clean
-        setTimeout(() => {
-          try {
-            decType.dispose();
-            const idx = AgentOrchestrator.activeDecorations.indexOf(decType);
-            if (idx !== -1) AgentOrchestrator.activeDecorations.splice(idx, 1);
-          } catch (e) {}
-        }, 4500);
-      }
     } catch (err: any) {
       console.warn('[Astrolabe] Could not reveal file in editor:', err?.message);
     }
@@ -290,7 +330,14 @@ export class AgentOrchestrator {
       this._planApprovalResolver({ approved: false, cancelled: true });
       this._planApprovalResolver = undefined;
     }
+    for (const child of this._activeSubOrchestrators) {
+      try { child.cancel(); } catch {}
+    }
+    this._activeSubOrchestrators.clear();
     this.terminalTools.dispose();
+    void this.liveEditorWriter.finishOrCancel(true);
+    this.liveTelemetry.setPhase('idle');
+    this.emitTelemetry(true);
     this.onUpdate({ type: 'log', text: '⏹️ Agent execution stopped by user.', logType: 'info' });
     this.onUpdate({ type: 'cancelled', text: 'Agent execution stopped by user.' });
     this.onUpdate({ type: 'complete' });
@@ -312,6 +359,33 @@ export class AgentOrchestrator {
     return this.fsTools;
   }
 
+  public enqueueMidTurnMessage(item: MidTurnQueuedItem): void {
+    if (!item || !item.id) return;
+    this._midTurnQueue.push(item);
+  }
+
+  public removeMidTurnMessage(id: string): void {
+    if (!id) return;
+    this._midTurnQueue = this._midTurnQueue.filter((entry) => entry.id !== id);
+  }
+
+  public editMidTurnMessage(id: string, promptText: string): void {
+    if (!id) return;
+    const trimmed = promptText.trim();
+    if (!trimmed) return;
+    const found = this._midTurnQueue.find((entry) => entry.id === id);
+    if (found) {
+      found.prompt = trimmed;
+      if (found.richPrompt !== undefined) {
+        found.richPrompt = trimmed;
+      }
+    }
+  }
+
+  public clearMidTurnQueue(): void {
+    this._midTurnQueue = [];
+  }
+
   public sendChatUpdate(text: string) {
     this.onUpdate({ type: 'log', text, logType: 'info' });
   }
@@ -319,13 +393,15 @@ export class AgentOrchestrator {
   public retrigger(prompt: string) {
     if (this._cancelled) { return; }
     this.onUpdate({ type: 'log', text: `🔄 Auto-Retrigger: ${prompt}`, logType: 'info' });
-    
-    // We get the current context
-    const currentModel = 'gemini-3.1-flash-lite'; // we default to this if not stored
-    
+
+    const cfg = vscode.workspace.getConfiguration('exovonhub');
+    const localModelName = cfg.get<string>('localLlmModelName');
+    const currentModel = this._lastModelName || (localModelName ? `local:${localModelName}` : (cfg.get<string>('preferredModel') || ''));
+    if (!currentModel) { return; }
+
     // Simulate a user message
     const msgs = [{ role: 'user', parts: [{ text: prompt }] }];
-    
+
     // Trigger execute safely without blocking
     this.execute(prompt, currentModel, msgs, `retrigger-${Date.now()}`).catch(console.error);
   }
@@ -335,6 +411,13 @@ export class AgentOrchestrator {
    */
   public dispose() {
     this._cancelled = true;
+    this._midTurnQueue = [];
+    for (const child of this._activeSubOrchestrators) {
+      try { child.dispose(); } catch {}
+    }
+    this._activeSubOrchestrators.clear();
+    clearEditorBlockHighlight();
+    void this.liveEditorWriter.finishOrCancel(true);
     this.terminalTools.dispose();
     if (this.mcpRouter) {
       this.mcpRouter.dispose();
@@ -424,6 +507,7 @@ export class AgentOrchestrator {
     // A1+A4: Reset per-execution state to prevent cross-prompt contamination
     this.modifiedFiles.clear();
     this._cancelled = false;
+    this._midTurnQueue = [];
     this._lastGeneratedMedia = undefined;
     this._currentMessageId = messageId;
 
@@ -526,7 +610,11 @@ export class AgentOrchestrator {
       
       // Prompt injection hardened system prompt with explicit boundary markers
       const isLocalModel = resolvedModel.startsWith('local:') || resolvedModel === 'local-custom-model';
+      this._lastModelName = resolvedModel;
       const config = vscode.workspace.getConfiguration('exovonhub');
+      const enableSubAgents = config.get<boolean>('enableSubAgents', true);
+      const maxSubAgents = Math.max(0, Math.min(8, Math.round(config.get<number>('maxSubAgents', 2))));
+      let subAgentsSpawnedCount = 0;
       const { DEFAULT_LOCAL_SYSTEM_PROMPT } = require('./prompts');
       const savedReasoningPref = getModelPreference(resolvedModel);
       const preflightReasoningCaps = isLocalModel
@@ -567,12 +655,14 @@ You are Astrolabe, a powerful autonomous AI assistant and software engineer embe
 You are helping the user research topics, analyze documentation, design architectures, and inspect, build, or deploy their workspace.
 Execute the tasks by invoking the provided tools in a step-by-step Plan-Execute-Verify loop.
 For every action, describe what you are doing first, then call the tool.
-Verify your changes by executing compiler/test commands where possible.
+Verify your changes by executing compiler/test commands where possible, and actually launch/exercise websites, APIs, apps, or games (call \`useSkill("runtime-app-verification")\`, \`verifyHttpService\`, \`browserNavigate\`/\`browserScreenshot\`, or \`captureAppWindow\`/\`inspectImage\`) before claiming completion.
+When an edit fails and returns a line-numbered snippet in the error, retry directly using those exact lines instead of unnecessarily re-reading the file.
+When testing multiple presets, configs, flags, or inputs (e.g. DPI scales or parameter sweeps), batch them into ONE shell loop/script via \`runCommand\` that prints a compact summary table instead of issuing dozens of separate command turns.
 When deploying code to the cloud, you MUST run local compilation/build checks (e.g. 'npm run build' or 'tsc') via 'runCommand' FIRST to catch silly errors before burning cloud compute.
 When you have finished all work, provide a concise summary of what you accomplished.
 
 SECURITY RULES (NEVER VIOLATE):
-- DIRECT WORKSPACE ACCESS: You have direct read and write access to the workspace files. Every modification is checkpointed by the system so the user can easily revert changes if needed. Always provide standard project-relative paths (e.g. "src/index.ts") when using file tools.
+- DIRECT WORKSPACE ACCESS: You have direct read and write access to the workspace files. Every modification is checkpointed by the system so the user can easily revert changes if needed. All file paths default to the active workspace root (e.g. "index.html" or "src/index.ts"); writing outside the workspace is blocked, so pass workspace paths directly.
 - You may ONLY read/write files within the current workspace.
 - You may NEVER access files outside the workspace root (e.g. ~/.ssh, /etc, ~/.config).
 - You may NEVER output or display secrets, API keys, tokens, or SSH keys.
@@ -587,8 +677,8 @@ AGENTIC BEHAVIOR ENFORCEMENT:
 - Always wrap your internal reasoning or planning in <thought>...</thought> tags before calling tools or answering the user. ONLY text outside of <thought> tags will be shown to the user as your actual reply.
 - ETERNITY MEMORY: If you learn a new user preference or workspace rule during this session (e.g., framework preferences, architectural decisions, styling rules), you MUST ask the user at the end of your run if they want you to save it to the Constitution for eternity. Use the \`updateConstitution\` tool if they agree.
 - Terminal Execution Environment: All terminal commands execute natively in the workspace root and immediately reflect your file modifications. Use terminal commands to explore the existing codebase, run tests, and verify builds after making edits.
-- TASK CHECKLIST: For complex workflows, you MUST manage a \`task.md\` file in the workspace root. Break down your steps using real markdown checkboxes (\`- [ ]\`, \`- [x]\`, do NOT use emojis). Update this file directly as you progress through your tasks.
-- PARALLEL TOOL EXECUTION: When you need multiple independent pieces of information (e.g., reading two different files, or listing a directory and reading a file), you MUST request ALL of them in the SAME response as parallel tool calls. Do NOT call them sequentially one-by-one.
+- TASK CHECKLIST: For multi-step workflows, carry the IDE-integrated \`task.md\` checklist via \`updateTasks(title?, tasks=[{title, status: "pending"|"in_progress"|"done"|"failed"}])\` (persisted to \`.exovon/task.md\` and rendered beneath the user prompt). Keep one item \`in_progress\` at a time and mark items \`done\` as soon as they finish.
+- PARALLEL TOOL EXECUTION: When it's easy and independent (e.g., reading multiple files, or listing a directory alongside a read), feel free to request multiple tool calls in the same response. No need to force batching when a step depends on the previous result.
 - MAX 300 LOC MODULARITY RULE: Never write more than 300 lines of code in a single file. Rather than writing 1000-2000 line monoliths, break components, utilities, and logic into clean, modular, self-contained files under 300 LOC each.
 - LINE-ACCURATE CODE INSPECTION: Always use viewFile to read code files. viewFile automatically outputs exact 1-indexed line numbers (e.g. " 1 | ...") and total line count. Do not invoke shell commands (like cat -n or wc -l) just to view code or count lines.
 
@@ -596,7 +686,7 @@ Available tools:
 - listDir(relativePath: string): Lists files.
 - viewFile(relativePath: string, startLine?: number, endLine?: number): Views file content or specific line ranges (1-indexed). For files longer than ~300 lines, ALWAYS specify startLine and endLine (e.g. startLine=400, endLine=600) to inspect only relevant sections without wasting context.
 - applyPatch(relativePath: string, searchBlock: string, replaceBlock: string): Replaces a block of code using fuzzy deterministic matching. Tolerates minor whitespace/indentation drift. Use this instead of line numbers.
-- createFile(relativePath: string, content: string): Creates a new file with the specified content.
+- createFile(relativePath: string, content: string): Creates or overwrites a file inside the active workspace root (pass e.g. "index.html" or "src/index.ts").
 - deleteFile(relativePath: string): Deletes a file.
 - semanticSearch(query: string, includePattern?: string): Search codebase files (returns full semantic AST chunks for TS/JS files).
 - getWorkspaceHash(): Returns the O(1) cryptographic Merkle hash of the workspace to verify state changes.
@@ -675,8 +765,8 @@ MANDATORY RULES:
           goalContext = `\n\n<|PROJECT_GOAL|>\n${fs.readFileSync(specPath, 'utf8')}\n</|PROJECT_GOAL|>\n`;
         }
 
-        // REF-4: Expose compact project memory index instead of dumping full history into prompt
-        memoryContext = await buildProjectMemoryIndex(workspaceRoot);
+        // REF-4: Keep project memory index static across turns so system KV cache hits on every prompt
+        memoryContext = await buildProjectMemoryIndex(workspaceRoot, { staticForKvCache: true });
 
         // Constitution TOC Injection
         let constPath = '';
@@ -726,7 +816,13 @@ MANDATORY RULES:
         const workspaceEnvContext = `\n\n<|WORKSPACE_ENVIRONMENT|>\nWorkspace Name: ${workspaceName}\nWorkspace Root (Absolute Path & Terminal CWD): ${workspaceRoot}\nPlatform: ${process.platform}\nTool Path Rule: All file, search, and terminal tools run inside "${workspaceRoot}" automatically. Always pass workspace-relative paths (e.g. ".", "task.md", "src/index.ts"). Never assume or reference "/workspace".\n</|WORKSPACE_ENVIRONMENT|>\n`;
 
         // Keep system instruction static across turns to preserve KV cache prefix hit rate
-        fullSystemInstruction = `${systemInstruction}${workspaceEnvContext}${goalContext}${memoryContext}${constitutionContext}${agentRulesContext}${agentsMdContext}${skillsCatalogContext}`;
+        const dateContext = buildSystemDateContext();
+        const customConstitution = (config.get<string>('systemConstitution', '') || '').trim();
+        const customConstitutionContext = customConstitution
+          ? `\n\n<|USER_SYSTEM_CONSTITUTION|>\n${customConstitution}\n</|USER_SYSTEM_CONSTITUTION|>\n`
+          : '';
+        const activeTasksContext = buildActiveTasksContext(workspaceRoot);
+        fullSystemInstruction = `${systemInstruction}${dateContext}${workspaceEnvContext}${goalContext}${memoryContext}${constitutionContext}${customConstitutionContext}${agentRulesContext}${agentsMdContext}${skillsCatalogContext}${activeTasksContext}`;
       } else {
         const noWorkspaceAlert = `
 
@@ -761,11 +857,21 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             }
           }
         } catch(e) {}
-        fullSystemInstruction = `${systemInstruction}\n${noWorkspaceAlert}${globalConstTOC}${agentsMdContext}${skillsCatalogContext}`;
+        const dateContext = buildSystemDateContext();
+        const customConstitution = (config.get<string>('systemConstitution', '') || '').trim();
+        const customConstitutionContext = customConstitution
+          ? `\n\n<|USER_SYSTEM_CONSTITUTION|>\n${customConstitution}\n</|USER_SYSTEM_CONSTITUTION|>\n`
+          : '';
+        fullSystemInstruction = `${systemInstruction}${dateContext}\n${noWorkspaceAlert}${globalConstTOC}${customConstitutionContext}${agentsMdContext}${skillsCatalogContext}`;
       }
 
-      // BP-6: Input Sanitization - Safely truncate prompt to prevent token limit crashes
-      const maxPromptLength = 20000;
+      const runtimeMaxContextTokens = await this.resolveRuntimeMaxContextTokens(resolvedModel, savedReasoningPref?.ctxSize);
+
+      // Context-scaled prompt sanitization so large-window models aren't crippled at 20k chars while small contexts stay safe
+      const maxPromptLength = Math.max(
+        20000,
+        Math.min(240000, Math.floor(runtimeMaxContextTokens * 0.55 * 3.5)),
+      );
       let sanitizedPrompt = prompt;
       if (prompt.length > maxPromptLength) {
         // Safe truncate to avoid bisecting words or JSON
@@ -781,8 +887,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
            }
         }
         
-        sanitizedPrompt = prompt.substring(0, slicePoint) + "\n...[TRUNCATED DUE TO SIZE LIMIT]";
-        this.onUpdate({ type: 'log', text: `⚠️ User prompt exceeded 20,000 characters and was truncated safely.`, logType: 'warning' });
+        sanitizedPrompt = prompt.substring(0, slicePoint) + `\n...[TRUNCATED TO ${maxPromptLength.toLocaleString()} CHARS TO FIT CONTEXT WINDOW]`;
+        this.onUpdate({ type: 'log', text: `⚠️ User prompt exceeded ${maxPromptLength.toLocaleString()} characters and was safely trimmed for context budget.`, logType: 'warning' });
       }
 
       // Set up the message history
@@ -794,26 +900,56 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         for (const msg of previousMessages) {
           if (msg.sender === 'user') {
             historyContents.push({ role: 'user', parts: [{ text: msg.text }] });
-          } else if (msg.sender === 'agent' && msg.text) {
-            historyContents.push({ role: 'model', parts: [{ text: msg.text }] });
+          } else if (msg.sender === 'agent') {
+            const rawAgentText = typeof msg.text === 'string' ? msg.text.trim() : '';
+            if (rawAgentText) {
+              historyContents.push({ role: 'model', parts: [{ text: rawAgentText }] });
+            } else if (Array.isArray(msg.timeline) || Array.isArray(msg.toolCalls) || msg.reasoning || msg.isCancelled) {
+              const tools = Array.isArray(msg.timeline)
+                ? msg.timeline.filter((e: any) => e.type === 'tool').map((e: any) => `- ${e.toolName || e.title} -> ${e.status || 'done'}`).slice(-20)
+                : (Array.isArray(msg.toolCalls) ? msg.toolCalls.map((t: any) => `- ${t.name} -> ${t.status || 'done'}`).slice(-20) : []);
+              const planApproved = Array.isArray(msg.timeline) && msg.timeline.some((e: any) => e.type === 'log' && /plan approved/i.test(e.title || ''));
+              const fallbackLines = ['[TURN EXECUTION RECORD — PREVIOUS TURN STOPPED MID-EXECUTION]'];
+              if (planApproved) fallbackLines.push('Plan Status: APPROVED BY USER — do NOT re-submit the plan via submitPlan.');
+              if (tools.length > 0) fallbackLines.push(...tools);
+              if (typeof msg.reasoning === 'string' && msg.reasoning.trim()) {
+                fallbackLines.push(`Last working thought: ${msg.reasoning.trim().slice(-400)}`);
+              }
+              historyContents.push({ role: 'model', parts: [{ text: fallbackLines.join('\n') }] });
+            }
           }
         }
         
-        // Preserve generous recent turn window; intelligent 85% auto-compaction summarizes older turns dynamically when needed.
+        // Preserve recent turn window while respecting BOTH turn count and character/token budget for the active model.
         const MAX_HISTORY_TURNS = 64;
+        const maxHistoryChars = Math.max(16000, Math.floor(runtimeMaxContextTokens * 0.58 * 3.5));
+        const measureMsgChars = (m: any) => (Array.isArray(m?.parts) ? m.parts.reduce((s: number, p: any) => s + (typeof p?.text === 'string' ? p.text.length : 0), 0) : 0);
+        let totalHistoryChars = historyContents.reduce((sum, m) => sum + measureMsgChars(m), 0);
+
         if (historyContents.length > MAX_HISTORY_TURNS) {
           const firstTwo = historyContents.slice(0, 2);
           const recent = historyContents.slice(-(MAX_HISTORY_TURNS - 2));
           historyContents = [...firstTwo, ...recent];
-          
-          // Ensure strict alternation after slicing
-          for (let i = 0; i < historyContents.length - 1; i++) {
-             if (historyContents[i].role === historyContents[i+1].role) {
-                historyContents[i].parts.push(...historyContents[i+1].parts);
-                historyContents.splice(i + 1, 1);
-                i--;
-             }
+          totalHistoryChars = historyContents.reduce((sum, m) => sum + measureMsgChars(m), 0);
+        }
+
+        // If oversized history still threatens context overflow before the turn starts, prune oldest middle turns cleanly.
+        if (totalHistoryChars > maxHistoryChars && historyContents.length > 4) {
+          const headAnchor = historyContents.slice(0, 2);
+          const tailWindow = historyContents.slice(2);
+          while (tailWindow.length > 2 && headAnchor.reduce((s, m) => s + measureMsgChars(m), 0) + tailWindow.reduce((s, m) => s + measureMsgChars(m), 0) > maxHistoryChars) {
+            tailWindow.shift();
           }
+          historyContents = [...headAnchor, ...tailWindow];
+        }
+
+        // Ensure strict alternation after slicing/pruning
+        for (let i = 0; i < historyContents.length - 1; i++) {
+           if (historyContents[i].role === historyContents[i+1].role) {
+              historyContents[i].parts.push(...historyContents[i+1].parts);
+              historyContents.splice(i + 1, 1);
+              i--;
+           }
         }
         
         const initialParts: any[] = [{ text: sanitizedPrompt }];
@@ -857,12 +993,15 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         ];
       }
 
+      this.liveEditorWriter.setWorkspaceRoot(this.fsTools.getWorkspaceRoot());
+      this.liveTelemetry.beginTurn(resolvedModel);
+      this.emitTelemetry(true);
+
       let completed = false;
       let loopCount = 0;
       let totalToolsExecuted = 0;
-      let lastExecutedToolName: string | null = null;
-      let consecutiveSameToolCount = 0;
-      const MAX_CONSECUTIVE_SAME_TOOL = 25;
+      const loopGuard = new ToolLoopGuard();
+      const turnDiffTracker = new TurnDiffTracker();
       let nudgeCount = 0;
       let lastStreamingText = '';
       let lastMeasuredTps: number | undefined;
@@ -940,7 +1079,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: {
-                      relativePath: { type: 'STRING' as any, description: 'File path relative to workspace root' },
+                      relativePath: { type: 'STRING' as any, description: 'File path inside the active workspace (defaults to workspace root, e.g. "index.html" or "src/app.ts")' },
                       startLine: { type: 'INTEGER' as any, description: 'Optional starting line (1-indexed, e.g. 400)' },
                       endLine: { type: 'INTEGER' as any, description: 'Optional ending line (1-indexed, inclusive, e.g. 600)' }
                     },
@@ -953,7 +1092,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: {
-                      relativePath: { type: 'STRING' as any, description: 'File path relative to workspace' },
+                      relativePath: { type: 'STRING' as any, description: 'File path inside the active workspace (defaults to workspace root, e.g. "src/app.ts")' },
                       searchBlock: { type: 'STRING' as any, description: 'The exact lines of code to find and replace. Include enough unique context lines to prevent multiple matches.' },
                       replaceBlock: { type: 'STRING' as any, description: 'The new lines of code that will replace the searchBlock.' }
                     },
@@ -962,16 +1101,31 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 },
                 {
                   name: 'multiReplaceFileContent',
-                  description: 'Replaces multiple non-adjacent blocks of code within the same file. Much faster than applying single patches sequentially for massive refactors.',
+                  description: 'Replaces one range or multiple non-adjacent blocks (`chunks`) within a single file. Each chunk or single edit MUST include `replacementContent` along with either `startLine`/`endLine` or `targetContent`.',
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: {
-                      relativePath: { type: 'STRING' as any, description: 'File path relative to workspace' },
-                      startLine: { type: 'INTEGER' as any, description: 'Start line of the chunk to replace (1-indexed)' },
-                      endLine: { type: 'INTEGER' as any, description: 'End line of the chunk to replace (inclusive)' },
-                      replacementContent: { type: 'STRING' as any, description: 'The complete new content to overwrite the lines from startLine to endLine.' }
+                      relativePath: { type: 'STRING' as any, description: 'File path inside the active workspace (e.g. "src/app.ts")' },
+                      startLine: { type: 'INTEGER' as any, description: 'Start line of a single chunk to replace (1-indexed)' },
+                      endLine: { type: 'INTEGER' as any, description: 'End line of a single chunk to replace (inclusive)' },
+                      targetContent: { type: 'STRING' as any, description: 'Optional exact snippet to match for a single edit (pair with replacementContent)' },
+                      replacementContent: { type: 'STRING' as any, description: 'New replacement text (REQUIRED for a single edit)' },
+                      chunks: {
+                        type: 'ARRAY' as any,
+                        description: 'List of non-adjacent chunks inside the same file. Every chunk MUST include `replacementContent`.',
+                        items: {
+                          type: 'OBJECT' as any,
+                          properties: {
+                            startLine: { type: 'INTEGER' as any, description: '1-indexed start line' },
+                            endLine: { type: 'INTEGER' as any, description: '1-indexed end line' },
+                            targetContent: { type: 'STRING' as any, description: 'Optional code snippet to match' },
+                            replacementContent: { type: 'STRING' as any, description: 'REQUIRED replacement code content' },
+                          },
+                          required: ['replacementContent'],
+                        },
+                      },
                     },
-                    required: ['relativePath', 'startLine', 'endLine', 'replacementContent']
+                    required: ['relativePath']
                   }
                 },
                 {
@@ -988,12 +1142,12 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 },
                 {
                   name: 'createFile',
-                  description: 'Create a new file in the workspace',
+                  description: 'Create or overwrite a file in the active workspace (paths default to the workspace root).',
                   parameters: {
                     type: 'OBJECT' as any,
                     properties: {
-                      relativePath: { type: 'STRING' as any, description: 'Relative path of the new file' },
-                      content: { type: 'STRING' as any, description: 'Complete content of the new file' }
+                      relativePath: { type: 'STRING' as any, description: 'File path inside the active workspace (defaults to workspace root, e.g. "index.html" or "src/app.ts")' },
+                      content: { type: 'STRING' as any, description: 'Complete content of the file' }
                     },
                     required: ['relativePath', 'content']
                   }
@@ -1081,6 +1235,40 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   }
                 },
                 {
+                  name: 'killProcess',
+                  description: 'Terminate an active background process (or active timer) by processId/timerId.',
+                  parameters: {
+                    type: 'OBJECT' as any,
+                    properties: {
+                      processId: { type: 'STRING' as any, description: 'The processId returned by runCommand when a command is still running (or a timerId).' }
+                    },
+                    required: ['processId']
+                  }
+                },
+                {
+                  name: 'setTimer',
+                  description: 'Start a controlled, cancellable wait timer in seconds (1-600s) instead of shelling out to sleep.',
+                  parameters: {
+                    type: 'OBJECT' as any,
+                    properties: {
+                      seconds: { type: 'NUMBER' as any, description: 'Duration to wait in seconds (between 1 and 600).' },
+                      label: { type: 'STRING' as any, description: 'Optional label describing what you are waiting for.' }
+                    },
+                    required: ['seconds']
+                  }
+                },
+                {
+                  name: 'cancelTimer',
+                  description: 'Cancel an active timer started with setTimer.',
+                  parameters: {
+                    type: 'OBJECT' as any,
+                    properties: {
+                      timerId: { type: 'STRING' as any, description: 'The timerId returned by setTimer.' }
+                    },
+                    required: ['timerId']
+                  }
+                },
+                {
                   name: 'deployToExovonCloud',
                   description: 'Deploy the current workspace to Exovon Cloud Hosting. Use this when the user asks to host or deploy their application.',
                   parameters: {
@@ -1092,6 +1280,29 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                     },
                     required: []
                   }
+                },
+                {
+                  name: 'updateTasks',
+                  description: 'Create or update the IDE-integrated task.md checklist (.exovon/task.md) displayed right beneath the user prompt.',
+                  parameters: {
+                    type: 'OBJECT' as any,
+                    properties: {
+                      title: { type: 'STRING' as any, description: 'Optional checklist heading' },
+                      tasks: {
+                        type: 'ARRAY' as any,
+                        description: 'Ordered list of task items for the checklist.',
+                        items: {
+                          type: 'OBJECT' as any,
+                          properties: {
+                            title: { type: 'STRING' as any, description: 'Short imperative step description' },
+                            status: { type: 'STRING' as any, enum: ['pending', 'in_progress', 'done', 'failed'], description: 'Current status of the task item' },
+                          },
+                          required: ['title', 'status'],
+                        },
+                      },
+                    },
+                    required: ['tasks'],
+                  },
                 },
                 {
                   name: 'submitPlan',
@@ -1236,6 +1447,10 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                     required: ['name']
                   }
                 },
+                ...MULTI_FILE_AND_BROWSER_DECLARATIONS,
+                ...VERIFY_INSPECT_DECLARATIONS,
+                ...EXTENSION_MARKETPLACE_DECLARATIONS,
+                ASK_USER_DECLARATION,
                 {
                   name: 'createDoc',
                   description: 'Creates and saves a structured Markdown document (research reports, architectural synthesis, design specs, user guides, meeting notes) and automatically renders its live preview side-by-side in Astrolabe without cluttering the chat.',
@@ -1250,6 +1465,10 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   }
                 }
         ];
+
+        if (!enableSubAgents || maxSubAgents <= 0) {
+          functionDeclarations = functionDeclarations.filter((fd) => fd.name !== 'spawnSubAgent');
+        }
 
         // Append MCP tools dynamically
         const mcpTools = this.mcpRouter.getTools();
@@ -1318,6 +1537,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             messages = compaction.messages;
             lastPromptTokens = compaction.afterTokens;
             lastPromptTokensBaseCount = messages.length;
+            await trimModelAndEngineMemory(this.brainCoordinator);
             this.onUpdate({
               type: 'contextAutoCompacted',
               beforeTokens: compaction.beforeTokens,
@@ -1433,11 +1653,18 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         let streamingText = '';
         let genStartTime: number | undefined;
         let totalGeneratedTokens = 0;
-        let stepRecordedHardwareTimings = false;
-        let stepRecordedPromptTimings = false;
         let stepCompletionTokens = 0;
+        let stepPromptEvalTokens: number | undefined;
+        let stepPromptTimeMs: number | undefined;
+        let stepPromptTps: number | undefined;
+        let stepHardwareCompletionTokens: number | undefined;
+        let stepHardwareCompletionTimeMs: number | undefined;
+        let stepHardwareCompletionTps: number | undefined;
         const streamRouter = new ThoughtAnswerStreamRouter();
         const toolTracker = new StreamingToolProgressTracker();
+        const fileWriteObserver = new StreamingFileWriteObserver();
+        this.liveTelemetry.beginStep();
+        this.emitTelemetry(true);
 
         for await (const chunk of responseStream) {
           if (this._cancelled) {
@@ -1447,35 +1674,42 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             for (const prep of toolTracker.observeStructuredCalls(chunk.toolPreparingCalls)) {
               this.onUpdate({ type: 'toolPreparing', ...prep });
             }
+            for (const target of fileWriteObserver.observeStructuredCalls(chunk.toolPreparingCalls)) {
+              void this.liveEditorWriter.onStreamingWrite(target);
+            }
+            totalGeneratedTokens += Math.max(1, chunk.toolPreparingCalls.length);
+            this.liveTelemetry.observeGeneratedDelta(1, 'tool');
+            this.emitTelemetry();
           }
           if (chunk.timings) {
+            this.liveTelemetry.observeTimings(chunk.timings, chunk.usage);
+            this.emitTelemetry();
             const t = extractTimingMetrics(chunk.timings);
             if (t.prompt_tokens !== undefined) {
               lastPromptTokens = t.prompt_tokens;
               turnPeakPromptTokens = Math.max(turnPeakPromptTokens, t.prompt_tokens);
             }
-            if (!stepRecordedPromptTimings && (t.prompt_tps !== undefined || t.prompt_time_ms !== undefined || t.prompt_eval_tokens !== undefined)) {
-              if (t.prompt_tps !== undefined) {
-                lastPromptTps = t.prompt_tps;
-                promptTpsList.push(t.prompt_tps);
-              }
-              if (t.prompt_time_ms !== undefined) turnTotalPromptTimeMs += t.prompt_time_ms;
-              if (t.prompt_eval_tokens !== undefined) {
-                turnTotalEvaluatedPromptTokens += t.prompt_eval_tokens;
-              } else if (t.prompt_tokens !== undefined) {
-                turnTotalEvaluatedPromptTokens += t.prompt_tokens;
-              }
-              stepRecordedPromptTimings = true;
+            if (t.prompt_tps !== undefined) {
+              lastPromptTps = t.prompt_tps;
+              stepPromptTps = t.prompt_tps;
             }
-            if (t.completion_time_ms !== undefined) lastCompletionTimeMs = t.completion_time_ms;
-            if (t.completion_tps !== undefined && !stepRecordedHardwareTimings) {
-              stepTpsList.push(t.completion_tps);
-              if (t.completion_time_ms !== undefined) turnTotalGenerationTimeMs += t.completion_time_ms;
-              if (t.completion_tokens !== undefined) {
-                turnTotalCompletionTokens += t.completion_tokens;
-                stepCompletionTokens = t.completion_tokens;
-              }
-              stepRecordedHardwareTimings = true;
+            if (t.prompt_time_ms !== undefined) stepPromptTimeMs = t.prompt_time_ms;
+            if (t.prompt_eval_tokens !== undefined) {
+              stepPromptEvalTokens = t.prompt_eval_tokens;
+            } else if (t.prompt_tokens !== undefined && stepPromptEvalTokens === undefined) {
+              stepPromptEvalTokens = t.prompt_tokens;
+            }
+            if (t.completion_time_ms !== undefined) {
+              lastCompletionTimeMs = t.completion_time_ms;
+              stepHardwareCompletionTimeMs = t.completion_time_ms;
+            }
+            if (t.completion_tps !== undefined) {
+              stepHardwareCompletionTps = t.completion_tps;
+              lastMeasuredTps = t.completion_tps;
+            }
+            if (t.completion_tokens !== undefined) {
+              stepHardwareCompletionTokens = t.completion_tokens;
+              stepCompletionTokens = t.completion_tokens;
             }
           }
           const candidate = chunk.candidates?.[0];
@@ -1487,6 +1721,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                     genStartTime = Date.now();
                   }
                   totalGeneratedTokens += Math.max(1, Math.round(part.text.length / 3.8));
+                  this.liveTelemetry.observeGeneratedDelta(Math.max(1, Math.round(part.text.length / 3.8)), 'reasoning');
+                  this.emitTelemetry();
                   const cleanThought = stripThoughtWrapperTags(part.text);
                   if (cleanThought) {
                     this.onUpdate({ type: 'reasoning', text: cleanThought });
@@ -1505,6 +1741,14 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 if (textPrep) {
                   this.onUpdate({ type: 'toolPreparing', ...textPrep });
                 }
+                for (const target of fileWriteObserver.observeTextStream(streamingText)) {
+                  void this.liveEditorWriter.onStreamingWrite(target);
+                }
+                this.liveTelemetry.observeGeneratedDelta(
+                  Math.max(1, Math.round(part.text.length / 3.8)),
+                  textPrep ? 'tool' : 'answer',
+                );
+                this.emitTelemetry();
                 // Route reasoning vs answer tokens live so post-thought output streams immediately
                 const routed = streamRouter.push(part.text);
                 if (routed.reasoning) {
@@ -1535,6 +1779,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             }
           }
           if (chunk.prompt_tokens || chunk.prompt_processed !== undefined) {
+            this.liveTelemetry.observePromptProgress(chunk.prompt_tokens, chunk.prompt_processed);
+            this.emitTelemetry();
             this.onUpdate({ 
               type: 'promptProgress', 
               promptTokens: chunk.prompt_tokens,
@@ -1542,6 +1788,8 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             });
           }
           if (chunk.usage) {
+            this.liveTelemetry.observeTimings(chunk.timings, chunk.usage);
+            this.emitTelemetry();
             const prompt_tokens = chunk.usage.prompt_tokens ?? chunk.prompt_tokens ?? lastPromptTokens;
             if (typeof prompt_tokens === 'number' && prompt_tokens > 0) {
               lastPromptTokens = prompt_tokens;
@@ -1550,6 +1798,9 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             const completion_tokens = chunk.usage.completion_tokens ?? (totalGeneratedTokens > 0 ? totalGeneratedTokens : undefined);
             if (completion_tokens) {
               stepCompletionTokens = completion_tokens;
+              if (stepHardwareCompletionTokens === undefined && typeof chunk.usage.completion_tokens === 'number') {
+                stepHardwareCompletionTokens = chunk.usage.completion_tokens;
+              }
             }
             const total_tokens = chunk.usage.total_tokens || ((prompt_tokens || 0) + (completion_tokens || 0));
             let completion_tps = chunk.usage.completion_tps;
@@ -1560,12 +1811,21 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             }
             if (completion_tps !== undefined) {
               lastMeasuredTps = completion_tps;
+              if (stepHardwareCompletionTps === undefined) stepHardwareCompletionTps = completion_tps;
             }
             if (typeof chunk.usage.prompt_tps === 'number' && chunk.usage.prompt_tps > 0) {
               lastPromptTps = chunk.usage.prompt_tps;
+              if (stepPromptTps === undefined) stepPromptTps = chunk.usage.prompt_tps;
             }
             const prompt_time_ms = chunk.usage.prompt_time_ms ?? chunk.timings?.prompt_ms;
+            if (typeof prompt_time_ms === 'number' && prompt_time_ms > 0 && stepPromptTimeMs === undefined) {
+              stepPromptTimeMs = prompt_time_ms;
+            }
             const completion_time_ms = chunk.usage.completion_time_ms ?? chunk.timings?.predicted_ms;
+            if (typeof completion_time_ms === 'number' && completion_time_ms > 0 && stepHardwareCompletionTimeMs === undefined) {
+              stepHardwareCompletionTimeMs = completion_time_ms;
+              lastCompletionTimeMs = completion_time_ms;
+            }
             // Mid-turn: update active KV context tokens only; defer TPS & full metrics footer until agent turn completes
             this.onUpdate({
               type: 'metrics',
@@ -1623,7 +1883,21 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           stepCompletionTokens = totalGeneratedTokens;
         }
 
-        if (!stepRecordedHardwareTimings && genStartTime && stepCompletionTokens > 0) {
+        if (stepPromptTps !== undefined) promptTpsList.push(stepPromptTps);
+        if (stepPromptTimeMs !== undefined) turnTotalPromptTimeMs += stepPromptTimeMs;
+        if (stepPromptEvalTokens !== undefined) turnTotalEvaluatedPromptTokens += stepPromptEvalTokens;
+
+        const finalizedStepTokens = stepHardwareCompletionTokens ?? stepCompletionTokens;
+        if (stepHardwareCompletionTimeMs !== undefined && finalizedStepTokens > 0) {
+          turnTotalGenerationTimeMs += stepHardwareCompletionTimeMs;
+          turnTotalCompletionTokens += finalizedStepTokens;
+          const stepTps = stepHardwareCompletionTps ?? Math.round((finalizedStepTokens / (stepHardwareCompletionTimeMs / 1000)) * 10) / 10;
+          stepTpsList.push(stepTps);
+        } else if (stepHardwareCompletionTps !== undefined && finalizedStepTokens > 0) {
+          turnTotalCompletionTokens += finalizedStepTokens;
+          turnTotalGenerationTimeMs += Math.max(50, Math.round((finalizedStepTokens / stepHardwareCompletionTps) * 1000));
+          stepTpsList.push(stepHardwareCompletionTps);
+        } else if (genStartTime && stepCompletionTokens > 0) {
           const stepElapsedMs = Math.max(50, Date.now() - genStartTime);
           turnTotalGenerationTimeMs += stepElapsedMs;
           turnTotalCompletionTokens += stepCompletionTokens;
@@ -1669,22 +1943,21 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
           });
           
           const toolResponseParts: any[] = [];
+          const pendingToolImageParts: any[] = [];
 
-          // 4. Parse Model Response
-          for (const callPart of functionCalls) {
-            if (this._cancelled) {
-               break;
-            }
-            
-            const call = (callPart as any).functionCall;
-            if (!call || !call.name || !call.args) { continue; }
-
-            const rawToolName = call.name;
-            const toolAliasMap: Record<string, string> = {
+          const toolAliasMap: Record<string, string> = {
               submitplane: 'submitPlan',
               submit_plane: 'submitPlan',
               submit_plan: 'submitPlan',
               submitplan: 'submitPlan',
+              update_tasks: 'updateTasks',
+              updatetasks: 'updateTasks',
+              update_task_list: 'updateTasks',
+              updatetasklist: 'updateTasks',
+              task_checklist: 'updateTasks',
+              taskchecklist: 'updateTasks',
+              set_tasks: 'updateTasks',
+              settasks: 'updateTasks',
               editplan: 'submitPlan',
               edit_plan: 'submitPlan',
               editplane: 'submitPlan',
@@ -1707,14 +1980,24 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               createfile: 'createFile',
               write_file: 'createFile',
               writefile: 'createFile',
+              write_to_file: 'createFile',
+              writetofile: 'createFile',
+              write_file_content: 'createFile',
+              writefilecontent: 'createFile',
+              save_file: 'createFile',
+              savefile: 'createFile',
               delete_file: 'deleteFile',
               deletefile: 'deleteFile',
               remove_file: 'deleteFile',
               apply_patch: 'applyPatch',
               applypatch: 'applyPatch',
+              edit_file: 'applyPatch',
+              editfile: 'applyPatch',
               multi_replace_file_content: 'multiReplaceFileContent',
               multireplacefilecontent: 'multiReplaceFileContent',
               multireplace: 'multiReplaceFileContent',
+              replace_file_content: 'multiReplaceFileContent',
+              replacefilecontent: 'multiReplaceFileContent',
               run_command: 'runCommand',
               runcommand: 'runCommand',
               execute_command: 'runCommand',
@@ -1789,106 +2072,146 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
               load_skill: 'useSkill',
               activateskill: 'useSkill',
               activate_skill: 'useSkill',
+              killprocess: 'killProcess',
+              kill_process: 'killProcess',
+              stopprocess: 'killProcess',
+              stop_process: 'killProcess',
+              terminateprocess: 'killProcess',
+              terminate_process: 'killProcess',
+              settimer: 'setTimer',
+              set_timer: 'setTimer',
+              starttimer: 'setTimer',
+              start_timer: 'setTimer',
+              waittimer: 'setTimer',
+              wait_timer: 'setTimer',
+              canceltimer: 'cancelTimer',
+              cancel_timer: 'cancelTimer',
+              stoptimer: 'cancelTimer',
+              stop_timer: 'cancelTimer',
+              cleartimer: 'cancelTimer',
+              clear_timer: 'cancelTimer',
+              killtimer: 'cancelTimer',
+              kill_timer: 'cancelTimer',
+              ...MULTI_FILE_AND_BROWSER_ALIASES,
+              ...VERIFY_INSPECT_ALIASES,
+              ...EXTENSION_MARKETPLACE_ALIASES,
+              ...ASK_USER_ALIASES,
             };
-            const lowerNoUnderscore = rawToolName.toLowerCase().replace(/[\-_]/g, '');
-            const toolName = toolAliasMap[lowerNoUnderscore] || toolAliasMap[rawToolName.toLowerCase()] || rawToolName;
-            
-            // CONSECUTIVE SAME-TOOL KILL SWITCH: Kill task if same tool is called 25+ times in a row with no other tools
-            if (toolName === lastExecutedToolName) {
-              consecutiveSameToolCount++;
-            } else {
-              lastExecutedToolName = toolName;
-              consecutiveSameToolCount = 1;
+
+            interface PreparedToolEntry {
+              call: any;
+              toolName: string;
+              toolId: string;
+              activeWsRoot: string;
+              blockedNudge?: string;
             }
+            const preparedCalls: PreparedToolEntry[] = [];
+            let triggeredLoopKill = false;
 
-            if (consecutiveSameToolCount >= MAX_CONSECUTIVE_SAME_TOOL) {
-              this.onUpdate({
-                type: 'log',
-                text: `🛑 Hallucination Loop Detected: Tool "${toolName}" was called ${consecutiveSameToolCount} times consecutively with no other tools in between. Terminating task and executing ACID rollback.`,
-                logType: 'error'
-              });
-              completed = true;
+            // Pre-flight normalize, enforce smart loop guard, and emit toolStart cleanly
+            for (const callPart of functionCalls) {
+              if (this._cancelled) {
+                throw new Error('AbortError: Agent execution cancelled.');
+              }
+              const call = (callPart as any).functionCall;
+              if (!call || !call.name || !call.args) { continue; }
 
-              if (this.checkpointer && this.initialPromptCheckpointId) {
-                try {
-                  const rb = await this.checkpointer.rollback(this.currentThreadId, this.initialPromptCheckpointId);
-                  if (rb.success) {
-                    this.onUpdate({
-                      type: 'log',
-                      text: `🔄 ACID Rollback Executed: Successfully reverted ${rb.restoredFiles.length} file(s) to pre-run checkpoint (${this.initialPromptCheckpointId}).`,
-                      logType: 'info'
-                    });
-                    this.onUpdate({
-                      type: 'checkpointRollbackComplete',
-                      checkpoint: rb.restoredCheckpoint || undefined,
-                      checkpointId: this.initialPromptCheckpointId,
-                      text: `ACID Rollback completed: workspace reverted to pre-run state.`
-                    });
-                  }
-                } catch (rbErr) {
-                  console.error('[Exovon] ACID Rollback error:', rbErr);
+              const rawToolName = call.name;
+              const lowerNoUnderscore = rawToolName.toLowerCase().replace(/[\-_]/g, '');
+              const toolName = toolAliasMap[lowerNoUnderscore] || toolAliasMap[rawToolName.toLowerCase()] || rawToolName;
+
+              const guardDecision = loopGuard.beforeCall(toolName, call.args);
+              if (guardDecision.action === 'terminate') {
+                this.onUpdate({
+                  type: 'log',
+                  text: `🛑 Loop Guard Terminated Turn: ${guardDecision.reason} Preserving existing workspace edits.`,
+                  logType: 'error'
+                });
+                completed = true;
+                this.onUpdate({
+                  type: 'finalAnswer',
+                  text: `Execution stopped by Loop Guard: ${guardDecision.reason} Existing workspace changes were preserved (use checkpoints if you wish to revert).`
+                });
+                triggeredLoopKill = true;
+                break;
+              }
+
+              const toolId = `call_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+              const toolArgs = JSON.stringify(call.args);
+              totalToolsExecuted++;
+              this.onUpdate({ type: 'toolStart', toolId, toolName, toolArgs });
+
+              const activeWsRoot = this.fsTools.getWorkspaceRoot();
+              const filePathToFocus = extractToolPathArg(call.args, { workspaceRoot: activeWsRoot, allowDirectoryDot: true });
+              if (filePathToFocus && this.brainCoordinator) {
+                const elements = this.brainCoordinator.getGraphForFile(filePathToFocus);
+                const nodeIds = elements.filter((e: any) => !e.data.source).map((e: any) => e.data.id);
+                this.onUpdate({ type: 'agentFocusNodes', nodeIds } as any);
+              }
+
+              if (toolName === 'listDir' || toolName === 'grepSearch' || toolName === 'semanticSearch' || toolName === 'viewFile' || toolName === 'multiReadFiles') {
+                if (currentPlan[0] && currentPlan[0].status !== 'success') {
+                  currentPlan[0].status = 'success';
+                  if (currentPlan[1]) { currentPlan[1].status = 'running'; }
+                }
+              } else if (toolName === 'applyPatch' || toolName === 'createFile' || toolName === 'deleteFile' || toolName === 'multiReplaceFileContent' || toolName === 'multiReplaceFiles') {
+                if (currentPlan[0]) { currentPlan[0].status = 'success'; }
+                if (currentPlan[1] && currentPlan[1].status !== 'success') {
+                  currentPlan[1].status = 'success';
+                  if (currentPlan[2]) { currentPlan[2].status = 'running'; }
+                }
+              } else if (toolName === 'runCommand') {
+                if (currentPlan[1]) { currentPlan[1].status = 'success'; }
+                if (currentPlan[2] && currentPlan[2].status !== 'success') {
+                  currentPlan[2].status = 'success';
+                  if (currentPlan[3]) { currentPlan[3].status = 'running'; }
                 }
               }
+              this.onUpdate({ type: 'plan', planSteps: [...currentPlan] });
 
-              this.onUpdate({
-                type: 'finalAnswer',
-                text: `Execution terminated: An infinite hallucination loop was detected (tool \`${toolName}\` called 25 times consecutively). All workspace modifications have been rolled back to their pre-run checkpoint via Shadow Git.`
+              preparedCalls.push({
+                call,
+                toolName,
+                toolId,
+                activeWsRoot,
+                blockedNudge: guardDecision.action === 'nudge' ? guardDecision.blockedResult : undefined,
               });
-              break;
             }
 
-            // A2: Unified toolId — single variable used for both toolStart and toolComplete
-            const toolId = `call_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-            const toolArgs = JSON.stringify(call.args);
-            totalToolsExecuted++;
-            this.onUpdate({ type: 'toolStart', toolId, toolName, toolArgs });
-            
-            let filePathToFocus = '';
-            if (call.args.path) { filePathToFocus = call.args.path; }
-            if (call.args.TargetFile) { filePathToFocus = call.args.TargetFile; }
-            if (call.args.SearchPath) { filePathToFocus = call.args.SearchPath; }
-            if (call.args.DirectoryPath) { filePathToFocus = call.args.DirectoryPath; }
-            if (call.args.relativePath) { filePathToFocus = call.args.relativePath; }
-
-            if (filePathToFocus && this.brainCoordinator) {
-              const elements = this.brainCoordinator.getGraphForFile(filePathToFocus);
-              const nodeIds = elements.filter((e: any) => !e.data.source).map((e: any) => e.data.id);
-              this.onUpdate({ type: 'agentFocusNodes', nodeIds } as any);
-            }
-
-            // Dynamically manage plan steps checklist based on active tools
-            if (toolName === 'listDir' || toolName === 'grepSearch' || toolName === 'semanticSearch' || toolName === 'viewFile') {
-              if (currentPlan[0] && currentPlan[0].status !== 'success') {
-                currentPlan[0].status = 'success';
-                if (currentPlan[1]) { currentPlan[1].status = 'running'; }
+            const executePreparedTool = async (entry: PreparedToolEntry): Promise<{ entry: PreparedToolEntry; result: string; isFailure: boolean }> => {
+              const { call, toolName, activeWsRoot, blockedNudge } = entry;
+              if (blockedNudge) {
+                this.onUpdate({ type: 'log', text: `⚠️ ${blockedNudge}`, logType: 'warning' });
+                return { entry, result: `Error: ${blockedNudge}`, isFailure: true };
               }
-            } else if (toolName === 'applyPatch' || toolName === 'createFile' || toolName === 'deleteFile') {
-              if (currentPlan[0]) { currentPlan[0].status = 'success'; }
-              if (currentPlan[1] && currentPlan[1].status !== 'success') {
-                currentPlan[1].status = 'success';
-                if (currentPlan[2]) { currentPlan[2].status = 'running'; }
-              }
-            } else if (toolName === 'runCommand') {
-              if (currentPlan[1]) { currentPlan[1].status = 'success'; }
-              if (currentPlan[2] && currentPlan[2].status !== 'success') {
-                currentPlan[2].status = 'success';
-                if (currentPlan[3]) { currentPlan[3].status = 'running'; }
-              }
-            }
-            this.onUpdate({ type: 'plan', planSteps: [...currentPlan] });
+              const config = vscode.workspace.getConfiguration('exovonhub');
+              const isAutonomous = config.get<boolean>('autonomousMode') || false;
 
-            const config = vscode.workspace.getConfiguration('exovonhub');
-            const isAutonomous = config.get<boolean>('autonomousMode') || false;
-
-            let result = '';
-            try {
-              const relPath = call.args.relativePath || call.args.path || call.args.file || call.args.target_file || call.args.directory || call.args.dir || '.';
-              const query = call.args.query || call.args.concept || call.args.search_term || call.args.pattern || call.args.query_string || '';
-              const content = call.args.content || call.args.contents || call.args.text || call.args.replacementContent || '';
-              const incPattern = call.args.includePattern || call.args.include;
+              let result = '';
+              try {
+                const relPath = extractToolPathArg(call.args, { workspaceRoot: activeWsRoot, allowDirectoryDot: false });
+                const dirRelPath = extractToolPathArg(call.args, { workspaceRoot: activeWsRoot, allowDirectoryDot: true });
+                if (activeWsRoot && FILE_MUTATING_TOOL_NAMES.has(toolName)) {
+                  const readResolver = (rp: string) => {
+                    const shadowCand = path.resolve(activeWsRoot, '.exovon-shadow', rp);
+                    if (fs.existsSync(shadowCand)) return shadowCand;
+                    return resolveSafeWorkspacePath(activeWsRoot, rp, activeWsRoot);
+                  };
+                  if (toolName === 'multiReplaceFiles') {
+                    const normalizedEdits = normalizeMultiReplaceInput(call.args);
+                    for (const ed of normalizedEdits) {
+                      if (ed.relativePath) turnDiffTracker.captureBefore(activeWsRoot, ed.relativePath, readResolver);
+                    }
+                  } else if (relPath) {
+                    turnDiffTracker.captureBefore(activeWsRoot, relPath, readResolver);
+                  }
+                }
+                const query = call.args.query || call.args.concept || call.args.search_term || call.args.pattern || call.args.query_string || '';
+                const content = extractToolContentArg(call.args);
+                const incPattern = call.args.includePattern || call.args.include;
 
               if (toolName === 'listDir') {
-                result = await this.fsTools.listDir(relPath);
+                result = await this.fsTools.listDir(dirRelPath);
               } else if (toolName === 'viewFile' || toolName === 'readFile') {
                 let startLine = call.args.startLine ?? call.args.StartLine ?? call.args.start_line ?? call.args.start ?? call.args.fromLine ?? call.args.from;
                 let endLine = call.args.endLine ?? call.args.EndLine ?? call.args.end_line ?? call.args.end ?? call.args.toLine ?? call.args.to;
@@ -1904,8 +2227,15 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 if (typeof endLine === 'string') endLine = parseInt(endLine, 10);
                 result = await this.fsTools.viewFile(relPath, isNaN(startLine) ? undefined : startLine, isNaN(endLine) ? undefined : endLine);
                 await this.revealFileInEditor(relPath, isNaN(startLine) ? undefined : startLine, isNaN(endLine) ? undefined : endLine, false);
+              } else if (toolName === 'multiReadFiles') {
+                const filesArg = call.args.files ?? call.args.paths ?? call.args;
+                result = await this.fsTools.multiReadFiles(filesArg, {
+                  onFileRead: async (fileRel, sLine, eLine) => {
+                    await this.revealFileInEditor(fileRel, sLine, eLine, false);
+                  },
+                });
               } else if (toolName === 'applyPatch') {
-                const patchPath = call.args.relativePath || call.args.path || call.args.file || call.args.filePath || call.args.target_file || relPath;
+                const patchPath = relPath;
                 const searchBlock = call.args.searchBlock ?? call.args.search ?? call.args.search_block ?? call.args.old_str ?? call.args.oldStr ?? call.args.target ?? call.args.find ?? call.args.before;
                 const replaceBlock = call.args.replaceBlock ?? call.args.replace ?? call.args.replace_block ?? call.args.new_str ?? call.args.newStr ?? call.args.replacement ?? call.args.after ?? '';
 
@@ -1919,6 +2249,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   }
                 }
                 result = await this.fsTools.applyPatch(patchPath, searchBlock, replaceBlock);
+                await this.liveEditorWriter.onToolExecuted(patchPath);
                 if (result.startsWith('Error')) {
                   throw new Error(result);
                 }
@@ -1941,43 +2272,135 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   }
                 } catch (e) {}
               } else if (toolName === 'multiReplaceFileContent') {
-                const replacePath = call.args.relativePath || call.args.path || call.args.file || call.args.filePath || relPath;
+                const replacePath = relPath;
+                let chunksArg = call.args.chunks ?? call.args.replacementChunks ?? call.args.replacement_chunks ?? call.args.edits ?? call.args.changes ?? call.args.replacements;
+                if (typeof chunksArg === 'string') {
+                  try {
+                    chunksArg = JSON.parse(chunksArg);
+                  } catch {
+                    const repaired = parseLenientJsonArgs(`{"chunks":${chunksArg}}`);
+                    if (Array.isArray(repaired.chunks)) chunksArg = repaired.chunks;
+                  }
+                } else if (chunksArg && typeof chunksArg === 'object' && !Array.isArray(chunksArg)) {
+                  chunksArg = [chunksArg];
+                }
+                const hasExplicitRange =
+                  call.args.startLine !== undefined ||
+                  call.args.StartLine !== undefined ||
+                  call.args.start_line !== undefined ||
+                  call.args.fromLine !== undefined;
+                const targetContentArg =
+                  call.args.targetContent ??
+                  call.args.TargetContent ??
+                  call.args.target_content ??
+                  call.args.searchBlock ??
+                  call.args.search_block ??
+                  call.args.search ??
+                  call.args.oldContent ??
+                  call.args.old_content ??
+                  call.args.old_str ??
+                  call.args.oldStr ??
+                  call.args.oldString ??
+                  call.args.target ??
+                  call.args.before;
                 const startLine = call.args.startLine ?? call.args.StartLine ?? call.args.start_line ?? call.args.fromLine ?? 1;
-                const endLine = call.args.endLine ?? call.args.EndLine ?? call.args.end_line ?? call.args.toLine ?? 1;
-                const replacementContent = call.args.replacementContent ?? call.args.content ?? call.args.replacement ?? call.args.text ?? call.args.code ?? '';
+                const endLine = call.args.endLine ?? call.args.EndLine ?? call.args.end_line ?? call.args.toLine ?? startLine;
+                const rawReplacementContent =
+                  call.args.replacementContent ??
+                  call.args.ReplacementContent ??
+                  call.args.replacement_content ??
+                  call.args.replaceBlock ??
+                  call.args.replace_block ??
+                  call.args.replace ??
+                  call.args.newContent ??
+                  call.args.new_content ??
+                  call.args.new_str ??
+                  call.args.newStr ??
+                  call.args.newString ??
+                  call.args.newText ??
+                  call.args.replacement ??
+                  call.args.after ??
+                  call.args.updated ??
+                  (content !== '' ? content : undefined);
 
                 if (replacePath.includes('.vscode/settings.json') || replacePath.includes('.vscode/tasks.json')) {
                   throw new Error('Rejected: High-risk settings modification.');
                 }
-                result = await this.fsTools.multiReplaceFileContent(replacePath, Number(startLine), Number(endLine), replacementContent);
+                let editedSpan: [number, number] = [Number(startLine) || 1, Number(endLine) || 1];
+                const editHook = {
+                  onFileEdited: async (_editedRel: string, sLine: number, eLine: number) => {
+                    editedSpan = [sLine, eLine];
+                  },
+                };
+                if (Array.isArray(chunksArg)) {
+                  result = await this.fsTools.multiReplaceFileContentChunks(replacePath, chunksArg, editHook);
+                } else if (typeof targetContentArg === 'string' && targetContentArg.length > 0) {
+                  if (rawReplacementContent === undefined) {
+                    throw new Error(
+                      `Error: Missing "replacementContent" for multiReplaceFileContent on "${replacePath}". Example: multiReplaceFileContent(relativePath="${replacePath}", chunks=[{ targetContent: "old", replacementContent: "new" }])`,
+                    );
+                  }
+                  result = await this.fsTools.multiReplaceFiles(
+                    {
+                      relativePath: replacePath,
+                      ...(hasExplicitRange ? { startLine: Number(startLine), endLine: Number(endLine) } : {}),
+                      targetContent: targetContentArg,
+                      replacementContent: String(rawReplacementContent),
+                    },
+                    editHook,
+                  );
+                } else if (hasExplicitRange && rawReplacementContent !== undefined) {
+                  result = await this.fsTools.multiReplaceFileContent(replacePath, Number(startLine), Number(endLine), String(rawReplacementContent));
+                } else {
+                  throw new Error(
+                    `Error: Invalid multiReplaceFileContent arguments for "${replacePath}". Pass either chunks=[{ startLine, endLine, replacementContent }] or { targetContent, replacementContent }.`,
+                  );
+                }
+                await this.liveEditorWriter.onToolExecuted(replacePath);
                 if (result.startsWith('Error')) {
                   throw new Error(result);
                 }
                 this.modifiedFiles.add(replacePath);
-                this.onUpdate({ type: 'log', text: `Modified lines ${startLine}-${endLine} of: "${replacePath}"`, logType: 'info' });
-                await this.revealFileInEditor(replacePath, Number(startLine), Number(endLine), true);
+                this.onUpdate({ type: 'log', text: `Modified "${replacePath}"`, logType: 'info' });
+                await this.revealFileInEditor(replacePath, editedSpan[0], editedSpan[1], true);
+              } else if (toolName === 'multiReplaceFiles') {
+                const editsArg = call.args && typeof call.args === 'object' ? call.args : {};
+                result = await this.fsTools.multiReplaceFiles(editsArg, {
+                  onFileEdited: async (editedRel, sLine, eLine) => {
+                    await this.liveEditorWriter.onToolExecuted(editedRel);
+                    this.modifiedFiles.add(editedRel);
+                    await this.revealFileInEditor(editedRel, sLine, eLine, true);
+                  },
+                });
+                if (result.startsWith('Error:')) {
+                  throw new Error(result);
+                }
               } else if (toolName === 'createFile') {
-                const createPath = call.args.relativePath || call.args.path || call.args.file || call.args.filePath || relPath;
-                const fileContent = call.args.content ?? call.args.contents ?? call.args.text ?? call.args.code ?? call.args.replacementContent ?? '';
+                const createPath = relPath;
+                const fileContent = content;
 
+                if (!createPath) {
+                  throw new Error('Missing file path argument. Provide a workspace file path such as "index.html" or "src/app.ts".');
+                }
                 if (createPath.includes('.vscode/settings.json') || createPath.includes('.vscode/tasks.json')) {
                   throw new Error('Rejected: High-risk settings modification.');
                 }
                 result = await this.fsTools.createFile(createPath, fileContent);
+                await this.liveEditorWriter.onToolExecuted(createPath);
                 if (result.startsWith('Error')) {
                   throw new Error(result);
                 }
                 this.modifiedFiles.add(createPath);
                 this.onUpdate({ type: 'log', text: `Created file: "${createPath}"`, logType: 'info' });
-                await this.revealFileInEditor(createPath, 1, Math.min(30, fileContent.split('\n').length), true);
+                await this.revealFileInEditor(createPath, 1, Math.max(1, fileContent.split('\n').length), true);
               } else if (toolName === 'deleteFile') {
-                const deletePath = call.args.relativePath || call.args.path || call.args.file || relPath;
+                const deletePath = relPath;
                 result = await this.fsTools.deleteFile(deletePath);
                 if (result.startsWith('Error')) {
                   throw new Error(result);
                 }
-                this.modifiedFiles.add(call.args.relativePath);
-                this.onUpdate({ type: 'log', text: `Deleted file: "${call.args.relativePath}"`, logType: 'info' });
+                this.modifiedFiles.add(deletePath);
+                this.onUpdate({ type: 'log', text: `Deleted file: "${deletePath}"`, logType: 'info' });
               } else if (toolName === 'grepSearch') {
                 result = await this.fsTools.grepSearch(query, incPattern);
               } else if (toolName === 'semanticSearch') {
@@ -2015,6 +2438,15 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 result = await this.terminalTools.sendTerminalInput(call.args.processId, call.args.input, call.args.waitSeconds);
               } else if (toolName === 'checkTerminalStatus') {
                 result = await this.terminalTools.checkTerminalStatus(call.args.processId, call.args.waitSeconds);
+              } else if (toolName === 'killProcess') {
+                result = await this.terminalTools.killProcess(call.args.processId || call.args.timerId || call.args.id);
+              } else if (toolName === 'setTimer') {
+                result = await this.terminalTools.setTimer(
+                  call.args.seconds ?? call.args.durationSeconds ?? call.args.delay,
+                  call.args.label,
+                );
+              } else if (toolName === 'cancelTimer') {
+                result = await this.terminalTools.cancelTimer(call.args.timerId || call.args.id || call.args.processId);
               } else if (toolName === 'deployToExovonCloud' || toolName === 'deployToCloud') {
                 if (!this.authDelegate) {
                   result = "SYSTEM ERROR: 401 Unauthorized. Instruct the user to log in via the Astrolabe Exovon Panel.";
@@ -2108,7 +2540,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   { name: 'runCommand', category: 'execution', description: 'Executes terminal command in workspace root.' },
                   { name: 'sendTerminalInput', category: 'execution', description: 'Sends interactive input to hanging terminal processes.' },
                   { name: 'checkTerminalStatus', category: 'execution', description: 'Checks background terminal process output.' },
+                  { name: 'killProcess', category: 'execution', description: 'Terminates a running background process or timer by ID.' },
+                  { name: 'setTimer', category: 'execution', description: 'Starts a cancellable wait timer in seconds (1-600s).' },
+                  { name: 'cancelTimer', category: 'execution', description: 'Cancels an active timer by timerId.' },
                   { name: 'submitPlan', category: 'planning', description: 'Submits markdown implementation plan for user review before file modifications.' },
+                  { name: 'updateTasks', category: 'planning', description: 'Updates the IDE-integrated .exovon/task.md checklist shown beneath the user prompt.' },
                   { name: 'queryConstitution', category: 'planning', description: 'Queries workspace permanent rules.' },
                   { name: 'updateConstitution', category: 'planning', description: 'Saves new permanent rules to workspace Constitution.' },
                   { name: 'queryProjectMemory', category: 'planning', description: 'Selectively queries .vscode/project_memory.json ("count", "list", "last", "recent", or "specific" index).' },
@@ -2120,7 +2556,11 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   { name: 'highlightBrowserElement', category: 'browser', description: 'Highlights DOM element in live browser preview.' },
                   { name: 'createDoc', category: 'synthesis', description: 'Creates a structured Markdown document (.md) and opens live split preview in Astrolabe without flooding chat.' },
                   { name: 'useSkill', category: 'planning', description: 'Loads full SKILL.md instructions and companion asset paths for a discovered skill.' },
-                  { name: 'generateImage', category: 'agent', description: 'Generates an image or graphic asset using the local Multimodal Diffusion Engine.' }
+                  { name: 'generateImage', category: 'agent', description: 'Generates an image or graphic asset using the local Multimodal Diffusion Engine.' },
+                  ASK_USER_REGISTRY_ENTRY,
+                  ...EXTRA_TOOL_REGISTRY_ENTRIES,
+                  ...VERIFY_INSPECT_REGISTRY_ENTRIES,
+                  ...EXTENSION_MARKETPLACE_REGISTRY_ENTRIES
                 ];
                 const filtered = category === 'all' ? allToolInfo : allToolInfo.filter(t => t.category === category);
                 result = JSON.stringify({
@@ -2129,6 +2569,55 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                   tools: filtered,
                   mcpTools: this.mcpRouter.getTools().map(t => ({ name: t.name, description: t.description }))
                 }, null, 2);
+              } else if (toolName === 'searchExtensions') {
+                const query = String(call.args.query ?? call.args.q ?? call.args.keyword ?? '').trim();
+                const limit = call.args.limit ?? call.args.size ?? 8;
+                const res = await searchOpenVsxExtensions(query, Number(limit) || 8);
+                result = JSON.stringify(
+                  res.error ? { success: false, error: res.error, results: res.results } : { success: true, count: res.results.length, results: res.results },
+                  null,
+                  2,
+                );
+              } else if (toolName === 'listInstalledExtensions') {
+                const installed = listInstalledExtensions();
+                result = JSON.stringify({ success: true, count: installed.length, extensions: installed }, null, 2);
+              } else if (toolName === 'installExtension') {
+                const extId = String(call.args.extensionId ?? call.args.extension_id ?? call.args.id ?? '').trim();
+                if (!isValidExtensionId(extId)) {
+                  result = JSON.stringify({
+                    success: false,
+                    error: `Invalid extension ID "${extId}". Expected exact "publisher.name" format (use searchExtensions first).`,
+                  });
+                } else {
+                  const approved = await this.approvalCallback(`Install Open VSX extension: ${extId}`);
+                  if (!approved) {
+                    result = JSON.stringify({
+                      success: false,
+                      rejected: true,
+                      message: `User declined installing extension "${extId}".`,
+                    });
+                  } else {
+                    const installRes = await installExtensionById(extId);
+                    result = JSON.stringify(installRes, null, 2);
+                  }
+                }
+              } else if (toolName === 'updateTasks') {
+                const wsRoot = activeWsRoot || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+                if (!wsRoot) {
+                  throw new Error('No open workspace folder to store task.md.');
+                }
+                const parsed = normalizeUpdateTasksArgs(call.args);
+                if (parsed.tasks.length === 0) {
+                  throw new Error('updateTasks requires at least one item in `tasks`: [{ title: "...", status: "pending"|"in_progress"|"done"|"failed" }].');
+                }
+                const snapshot = writeTaskChecklist(wsRoot, parsed.tasks, parsed.title);
+                const doneCount = snapshot.tasks.filter((t) => t.status === 'done').length;
+                this.onUpdate({
+                  type: 'taskList',
+                  tasks: snapshot.tasks,
+                  taskFilePath: snapshot.relativePath,
+                });
+                result = `Updated ${snapshot.relativePath} (${doneCount}/${snapshot.tasks.length} done).`;
               } else if (toolName === 'submitPlan') {
                 const planContent = call.args.plan || call.args.content || call.args.markdown || call.args.planMarkdown || call.args.text || call.args.relativePath || JSON.stringify(call.args);
                 const planTitle = call.args.title || undefined;
@@ -2137,14 +2626,6 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 
                 const approvalResult = await new Promise<{ approved: boolean, feedback?: string, cancelled?: boolean }>((resolve) => {
                   this._planApprovalResolver = resolve;
-                  // 5-minute timeout for plan review
-                  setTimeout(() => {
-                    if (this._planApprovalResolver) {
-                      this._planApprovalResolver({ approved: false });
-                      this._planApprovalResolver = undefined;
-                      this.onUpdate({ type: 'log', text: '⏳ Plan review timed out after 5 minutes.', logType: 'warning' });
-                    }
-                  }, 300000);
                 });
                 
                 if (approvalResult.approved) {
@@ -2164,37 +2645,79 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                     result = 'Plan rejected by user. Please ask for clarification or wait for further instructions.';
                   }
                 }
+              } else if (toolName === 'askUser') {
+                const normalizedQ = normalizeAskUserArgs(call.args, `q-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+                if (!normalizedQ.ok) {
+                  result = `Error: ${normalizedQ.error}`;
+                } else if (!this.userQuestionCallback) {
+                  result = 'Interactive user question UI is unavailable in this session. Proceed with sensible defaults or state your question in text.';
+                } else {
+                  const userResponse = await this.userQuestionCallback(normalizedQ.prompt);
+                  result = formatUserQuestionToolResult(normalizedQ.prompt, userResponse);
+                }
               } else if (toolName === 'spawnSubAgent') {
-                this.onUpdate({ type: 'log', text: `🤖 Spawning Sub-Agent for task: "${call.args.taskDescription}"`, logType: 'info' });
-                
-                const subOrchestrator = new AgentOrchestrator(
-                  this.approvalCallback, 
-                  this.fileApprovalCallback, 
-                  (update) => {
-                    if (update.type === 'log') {
-                       this.onUpdate({ type: 'log', text: `[Sub-Agent] ${update.text}`, logType: update.logType });
+                if (!enableSubAgents || maxSubAgents <= 0) {
+                  result = 'Sub-agents are disabled in Astrolabe Agent Settings (enableSubAgents=false). Handle this task directly without spawning sub-agents.';
+                } else if (subAgentsSpawnedCount >= maxSubAgents) {
+                  result = `Sub-agent limit reached (${subAgentsSpawnedCount}/${maxSubAgents} allowed in Agent Settings). Complete remaining work directly without spawning additional sub-agents.`;
+                } else {
+                  subAgentsSpawnedCount++;
+                  const taskDescription = String(call.args.taskDescription || call.args.task || call.args.prompt || '').trim();
+                  if (!taskDescription) {
+                    result = 'Error: Missing taskDescription for spawnSubAgent.';
+                  } else {
+                    this.onUpdate({ type: 'log', text: `🤖 Spawning Sub-Agent (${subAgentsSpawnedCount}/${maxSubAgents}, model: ${resolvedModel}) for task: "${taskDescription}"`, logType: 'info' });
+
+                    const subOrchestrator = new AgentOrchestrator(
+                      this.approvalCallback,
+                      this.fileApprovalCallback,
+                      (update) => {
+                        if (update.type === 'log') {
+                          this.onUpdate({ type: 'log', text: `[Sub-Agent] ${update.text}`, logType: update.logType });
+                        }
+                      },
+                      this.brainCoordinator,
+                      this.context,
+                      this.authDelegate,
+                    );
+                    this._activeSubOrchestrators.add(subOrchestrator);
+
+                    try {
+                      result = await new Promise<string>((resolve) => {
+                        let finalResult = 'Sub-agent completed without final answer.';
+                        let settled = false;
+                        const originalOnUpdate = (subOrchestrator as any).rawOnUpdate;
+                        (subOrchestrator as any).rawOnUpdate = (update: AgentUpdate) => {
+                          if (update.type === 'finalAnswer') {
+                            finalResult = update.text || 'Done';
+                          } else if (update.type === 'cancelled') {
+                            if (!settled) {
+                              settled = true;
+                              resolve(`Sub-Agent cancelled. Partial output: ${finalResult}`);
+                            }
+                          } else if (update.type === 'complete') {
+                            if (!settled) {
+                              settled = true;
+                              resolve(`Sub-Agent finished. Result: ${finalResult}`);
+                            }
+                          }
+                          originalOnUpdate.call(subOrchestrator, update);
+                        };
+                        subOrchestrator.execute(
+                          `You are an isolated specialized sub-agent. Your task is strictly bounded:\n${taskDescription}\n\nComplete this task thoroughly and return a concise, verified final answer.`,
+                          resolvedModel,
+                          [],
+                          `sub-${Date.now()}`,
+                          undefined,
+                          options,
+                        );
+                      });
+                    } finally {
+                      this._activeSubOrchestrators.delete(subOrchestrator);
+                      subOrchestrator.dispose();
                     }
-                  }, 
-                  this.brainCoordinator, 
-                  this.context
-                );
-                
-                result = await new Promise<string>((resolve) => {
-                  const subMessages = [
-                    { role: 'user', parts: [{ text: `You are a specialized sub-agent. Your task is strictly bounded: ${call.args.taskDescription}. You must complete this task and return your final output. Be concise.` }] }
-                  ];
-                  let finalResult = 'Sub-agent completed without final answer.';
-                  const originalOnUpdate = (subOrchestrator as any).rawOnUpdate;
-                  (subOrchestrator as any).rawOnUpdate = (update: AgentUpdate) => {
-                     if (update.type === 'finalAnswer') {
-                         finalResult = update.text || 'Done';
-                     } else if (update.type === 'complete') {
-                         resolve(`Sub-Agent finished. Result: ${finalResult}`);
-                     }
-                     originalOnUpdate.call(subOrchestrator, update);
-                  };
-                  subOrchestrator.execute('', 'gemini-3.1-flash-lite', subMessages, `sub-${Date.now()}`);
-                });
+                  }
+                }
               } else if (toolName === 'queryConstitution') {
                 const topicQuery = (call.args.topic || call.args.category || '').trim();
                 this.onUpdate({ type: 'log', text: `📜 Querying Constitution for topic: "${topicQuery || 'all'}"`, logType: 'info' });
@@ -2384,21 +2907,53 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 });
 
                 result = `Document "${title}" successfully created at "${relativeDisplay}" (${wordCount} words, ${sizeKB} KB) and opened in side-by-side Markdown preview for the user.`;
-              } else if (toolName === 'openBrowserPreview') {
-                this.onUpdate({ type: 'log', text: `🌐 Opening VS Code Simple Browser at: ${call.args.url}`, logType: 'info' });
+              } else if (BROWSER_DRIVER_TOOL_NAMES.has(toolName) || VERIFY_INSPECT_TOOL_NAMES.has(toolName)) {
+                const isVerifyTool = VERIFY_INSPECT_TOOL_NAMES.has(toolName);
+                this.onUpdate({
+                  type: 'log',
+                  text: isVerifyTool ? `🔎 Verification action: ${toolName}` : `🌐 Browser action: ${toolName}`,
+                  logType: 'info',
+                });
                 try {
-                  await vscode.commands.executeCommand('simpleBrowser.show', call.args.url);
-                  result = `Successfully opened ${call.args.url} in VS Code Simple Browser natively. The user can now see it.`;
+                  const execRes = isVerifyTool
+                    ? toolName === 'inspectImage'
+                      ? await runInspectImage(entry.activeWsRoot, call.args)
+                      : toolName === 'verifyHttpService'
+                        ? await runVerifyHttpService(call.args)
+                        : await runCaptureAppWindow(entry.activeWsRoot, call.args)
+                    : await executeBrowserToolWithMedia(BrowserDriverService.getInstance(), toolName, call.args);
+
+                  if (execRes.imageAttachment?.data) {
+                    const acceptsVision = canModelAcceptVision(resolvedModel, {
+                      mmprojPath: savedReasoningPref?.mmprojPath,
+                      modality: savedReasoningPref?.modality,
+                    });
+                    if (acceptsVision) {
+                      pendingToolImageParts.push({
+                        text: `[Visual image attached from ${execRes.imageAttachment.relativePath || toolName}]`,
+                      });
+                      pendingToolImageParts.push({
+                        inlineData: {
+                          mimeType: execRes.imageAttachment.mimeType,
+                          data: execRes.imageAttachment.data,
+                        },
+                      });
+                      result = execRes.text;
+                    } else {
+                      try {
+                        const parsed = JSON.parse(execRes.text);
+                        parsed.visionAttached = false;
+                        parsed.visionNote = 'Image exists on disk, but the active model has no vision/mmproj projector enabled; visual pixels were not injected.';
+                        result = JSON.stringify(parsed, null, 2);
+                      } catch {
+                        result = execRes.text;
+                      }
+                    }
+                  } else {
+                    result = execRes.text;
+                  }
                 } catch (e: any) {
-                  result = `Error opening simple browser: ${e.message}`;
-                }
-              } else if (toolName === 'highlightBrowserElement') {
-                this.onUpdate({ type: 'log', text: `✨ Highlighting element in browser: ${call.args.selector}`, logType: 'info' });
-                if (InspectorProxy.activeProxy) {
-                  InspectorProxy.activeProxy.pushSSEEvent('highlight', { selector: call.args.selector });
-                  result = `Flashed element matching "${call.args.selector}" in the browser preview successfully.`;
-                } else {
-                  result = `Error: Inspector Proxy is not running. The user needs to toggle it on first.`;
+                  result = `Error running ${toolName}: ${e.message}`;
                 }
               } else if (toolName === 'generateImage') {
                 this.onUpdate({ type: 'log', text: `🎨 Synthesizing visual asset with Diffusion Engine: "${call.args.prompt}"`, logType: 'info' });
@@ -2497,54 +3052,134 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 result = JSON.stringify({ success: false, error: `Tool "${toolName}" is not registered.`, suggestion: "Check available tools in system prompt." });
               }
             } catch (err: any) {
-              result = JSON.stringify({ success: false, error: err.message, suggestion: "Retry the tool with correct parameters or use a different approach." });
+              if (this._cancelled || /AbortError/i.test(String(err?.message || ''))) {
+                throw err;
+              }
+              const suggestion =
+                toolName === 'multiReplaceFileContent' || toolName === 'multiReplaceFiles'
+                  ? 'Use multiReplaceFileContent(relativePath, chunks=[{ startLine, endLine, replacementContent }]) (every chunk requires replacementContent), or use applyPatch(relativePath, searchBlock, replaceBlock).'
+                  : 'Retry the tool with correct parameters or use a different approach.';
+              result = JSON.stringify({ success: false, error: err.message, suggestion });
+            }
+
+            if (this._cancelled) {
+              throw new Error('AbortError: Agent execution cancelled.');
             }
 
             const isFailure = result.startsWith('Error') || result.startsWith('Rejected') || result.includes('"success":false');
+            return { entry, result, isFailure };
+          };
 
-            this.onUpdate({
-              type: 'agentToolComplete',
-              toolId,
-              toolStatus: isFailure ? 'failed' : 'success',
-              toolOutput: result
-            });
+          const batches = triggeredLoopKill
+            ? []
+            : partitionToolCallsForExecution(preparedCalls, (item) => item.toolName);
 
-            if (this.checkpointer && !isFailure) {
-              try {
-                const touched = this.fsTools.getTouchedFiles();
-                const allFiles = [...new Set([...touched.modified, ...touched.created])];
-                if (allFiles.length > 0) {
-                  const chk = await this.checkpointer.createCheckpoint(
-                    this.currentThreadId,
-                    this.lastCheckpointId,
-                    'tool_complete',
-                    `Step: ${toolName}`,
-                    messages,
-                    allFiles,
-                    touched.created,
-                    touched.deleted
-                  );
-                  this.lastCheckpointId = chk.id;
-                  this.onUpdate({ type: 'checkpointCreated', checkpoint: chk, checkpointId: chk.id });
+          for (const batch of batches) {
+            if (this._cancelled || completed) break;
+            const outcomes = batch.parallel
+              ? await Promise.all(batch.items.map((item) => executePreparedTool(item.call)))
+              : [await executePreparedTool(batch.items[0].call)];
+
+            for (const outcome of outcomes) {
+              const { entry, result, isFailure } = outcome;
+              if (!entry.blockedNudge) {
+                loopGuard.recordOutcome(entry.toolName, isFailure);
+              }
+              this.onUpdate({
+                type: 'agentToolComplete',
+                toolId: entry.toolId,
+                toolStatus: isFailure ? 'failed' : 'success',
+                toolOutput: result
+              });
+
+              if (this.checkpointer && shouldCreateCheckpointForTool(entry.toolName, isFailure)) {
+                try {
+                  const touched = this.fsTools.getTouchedFiles();
+                  const allFiles = [...new Set([...touched.modified, ...touched.created])];
+                  if (allFiles.length > 0) {
+                    const chk = await this.checkpointer.createCheckpoint(
+                      this.currentThreadId,
+                      this.lastCheckpointId,
+                      'tool_complete',
+                      `Step: ${entry.toolName}`,
+                      messages,
+                      allFiles,
+                      touched.created,
+                      touched.deleted
+                    );
+                    this.lastCheckpointId = chk.id;
+                    this.onUpdate({ type: 'checkpointCreated', checkpoint: chk, checkpointId: chk.id });
+                  }
+                } catch (chkErr) {
+                  console.warn('[Exovon] Tool checkpoint warning:', chkErr);
                 }
-              } catch (chkErr) {
-                console.warn('[Exovon] Tool checkpoint warning:', chkErr);
               }
-            }
 
-            toolResponseParts.push({
-              functionResponse: {
-                name: toolName,
-                response: { result }
-              }
-            });
+              toolResponseParts.push({
+                functionResponse: {
+                  ...(entry.call?.id ? { id: entry.call.id } : {}),
+                  name: entry.toolName,
+                  response: { result }
+                }
+              });
+            }
           }
 
           // Add the tools' outputs as a single message to history
           messages.push({
             role: 'user',
-            parts: toolResponseParts
+            parts: [...toolResponseParts, ...pendingToolImageParts]
           });
+
+          // Drain any mid-turn messages queued by the user so they steer the very next model step
+          if (this._midTurnQueue.length > 0 && !this._cancelled) {
+            const drained = this._midTurnQueue.splice(0, this._midTurnQueue.length);
+            const liveTimestamp = buildLiveDateTimeLine();
+            const followUpParts: any[] = [];
+            const combinedText = drained
+              .map((d) => (d.richPrompt || d.prompt || '').trim())
+              .filter(Boolean)
+              .join('\n\n');
+            if (combinedText) {
+              followUpParts.push({
+                text: `${liveTimestamp}\n\n[User Follow-up Message]:\n${combinedText}`,
+              });
+            }
+            for (const d of drained) {
+              if (Array.isArray(d.images)) {
+                for (const imgBase64 of d.images) {
+                  let b64Data = imgBase64;
+                  let mimeType = 'image/jpeg';
+                  if (imgBase64.startsWith('data:')) {
+                    const matches = imgBase64.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
+                    if (matches) {
+                      mimeType = matches[1];
+                      b64Data = matches[2];
+                    }
+                  }
+                  followUpParts.push({ inlineData: { data: b64Data, mimeType } });
+                }
+              }
+            }
+            if (followUpParts.length > 0) {
+              messages.push({ role: 'user', parts: followUpParts });
+              for (const d of drained) {
+                this.allSessionMessages.push({
+                  sender: 'user',
+                  text: d.prompt,
+                  timestamp: new Date().toISOString(),
+                });
+              }
+              const nextMessageId = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+              this._currentMessageId = nextMessageId;
+              this.onUpdate({
+                type: 'midTurnDispatched',
+                ids: drained.map((d) => d.id),
+                items: drained,
+                nextMessageId,
+              });
+            }
+          }
 
         } else {
           // No more tool calls; check if model merely thought without emitting an executable action
@@ -2649,8 +3284,40 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         }
       });
 
-      // Trigger Phase 1 Permanent Memory Summarization in the background using the active working model
-      if (messages.length > 1 && !this._cancelled) {
+      this.liveTelemetry.finalizeTurn({
+        timings: {
+          predicted_per_second: avgOutTps,
+          prompt_per_second: avgPrefillTps,
+          prompt_ms: turnTotalPromptTimeMs > 0 ? turnTotalPromptTimeMs : undefined,
+          predicted_ms: turnTotalGenerationTimeMs > 0 ? turnTotalGenerationTimeMs : lastCompletionTimeMs,
+        },
+        usage: {
+          prompt_tokens: effectivePromptTokens,
+          completion_tokens: fallbackCompletionTokens,
+        },
+      });
+      this.emitTelemetry(true);
+      await this.liveEditorWriter.finishOrCancel(false);
+
+      const finalWsRoot = this.fsTools.getWorkspaceRoot();
+      const turnDiffSummary = turnDiffTracker.buildSummary(
+        this._currentMessageId || `turn_${Date.now()}`,
+        finalWsRoot,
+        finalWsRoot
+          ? (rp: string) => {
+              const shadowCand = path.resolve(finalWsRoot, '.exovon-shadow', rp);
+              if (fs.existsSync(shadowCand)) return shadowCand;
+              return resolveSafeWorkspacePath(finalWsRoot, rp, finalWsRoot);
+            }
+          : undefined,
+      );
+      if (turnDiffSummary) {
+        this.onUpdate({ type: 'turnDiffSummary', turnDiff: turnDiffSummary });
+      }
+
+      // Only persist session memory when meaningful workspace activity occurred, and avoid firing
+      // a rival background LLM prompt against single-slot local servers (which evicts Slot 0 KV cache).
+      if (messages.length > 1 && !this._cancelled && (totalToolsExecuted > 0 || this.modifiedFiles.size > 0)) {
         this.summarizeAndSaveMemory(messages, resolvedModel).catch(e => console.error('Memory summarization failed:', e));
       }
 
@@ -2667,6 +3334,24 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         raw.includes('ECONNRESET');
 
       if (isCancellation) {
+        await this.liveEditorWriter.finishOrCancel(true);
+        const snap = this.liveTelemetry.getSnapshot();
+        const partialCompletionTokens = snap.generatedTokens || 0;
+        const effectivePrompt = snap.promptTokens || 0;
+        if (effectivePrompt > 0 || partialCompletionTokens > 0) {
+          this.onUpdate({
+            type: 'metrics',
+            metrics: {
+              ...(effectivePrompt > 0 ? { prompt_tokens: effectivePrompt } : {}),
+              completion_tokens: partialCompletionTokens,
+              total_tokens: effectivePrompt + partialCompletionTokens,
+              ...(snap.avgDecodeTps !== undefined || snap.decodeTps !== undefined ? { completion_tps: snap.avgDecodeTps ?? snap.decodeTps } : {}),
+              ...(snap.prefillTps !== undefined ? { prompt_tps: snap.prefillTps } : {}),
+            },
+          });
+        }
+        this.liveTelemetry.setPhase('idle');
+        this.emitTelemetry(true);
         this.onUpdate({
           type: 'log',
           text: '⏹️ Agent execution stopped by user.',
@@ -2837,6 +3522,19 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       const targetModel = activeModel || config.get<string>('preferredModel') || 'Qwen/Qwen3-235B-A22B-Instruct-2507';
 
       const saved = await saveProjectMemorySession(workspaceRoot, targetModel, messages, async (summaryPrompt) => {
+        // Local engines run single-slot (-np 1): never run a background summarization call that overwrites the chat KV cache!
+        const isLocalTarget = targetModel === 'local-custom-model' || targetModel.startsWith('local:');
+        if (isLocalTarget) {
+          const modifiedList = [...this.modifiedFiles];
+          const recentUser = messages.filter((m) => m.role === 'user').slice(-2).map((m) =>
+            (m.parts || []).map((p: any) => p.text || '').join(' ').split('\n')[0].trim()
+          ).filter(Boolean);
+          const bullets = [
+            ...(recentUser.length > 0 ? [`- Request: ${recentUser.join(' -> ').slice(0, 220)}`] : []),
+            ...(modifiedList.length > 0 ? [`- Modified files: ${modifiedList.join(', ')}`] : []),
+          ];
+          return bullets.join('\n');
+        }
         let rawSummaryText = '';
         if ((targetModel.startsWith('gemini') || targetModel.startsWith('gemma')) && this.ai) {
           const response = await this.ai.models.generateContent({
@@ -3042,7 +3740,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       }
     }));
 
-    let lastCallIds: Record<string, string> = {};
+    const callIdTracker = new ToolCallIdTracker();
 
     for (const m of messages) {
       if (m.role === 'user' || m.role === 'system') {
@@ -3055,13 +3753,14 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         
         if (toolResponses.length > 0) {
           for (const tr of toolResponses) {
-            let resStr = JSON.stringify(tr.functionResponse.response);
-            if (resStr.length > 6000) {
-              resStr = resStr.substring(0, 3500) + '\n... [Remaining output truncated for local model context budget] ...\n' + resStr.substring(resStr.length - 1500);
-            }
+            const resStr = budgetToolResponsePayload(
+              tr.functionResponse.name,
+              tr.functionResponse.response,
+              6000,
+            );
             openAiMessages.push({
               role: 'tool',
-              tool_call_id: lastCallIds[tr.functionResponse.name] || (tr.functionResponse.name + '_call'),
+              tool_call_id: callIdTracker.consumeResponseCallId(tr.functionResponse),
               name: tr.functionResponse.name,
               content: resStr
             });
@@ -3090,18 +3789,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         if (textParts) { aiMsg.content = textParts; }
         
         if (funcCalls.length > 0) {
-          aiMsg.tool_calls = funcCalls.map((fc: any, fcIdx: number) => {
-            const cid = fc.functionCall.id || `${fc.functionCall.name}_call_${fcIdx}`;
-            lastCallIds[fc.functionCall.name] = cid;
-            return {
-              id: cid,
-              type: 'function',
-              function: {
-                name: fc.functionCall.name,
-                arguments: JSON.stringify(fc.functionCall.args)
-              }
-            };
-          });
+          aiMsg.tool_calls = callIdTracker.registerAssistantCalls(funcCalls);
         }
         openAiMessages.push(aiMsg);
       }
@@ -3323,7 +4011,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
       openAiMessages,
       openAiTools,
       isLocalTarget
-        ? { supportsRepeatPenalty, includeUsage: true, sampling: localSampling, reasoning: reasoningOptions }
+        ? { supportsRepeatPenalty, includeUsage: true, cachePrompt: supportsRepeatPenalty, sampling: localSampling, reasoning: reasoningOptions }
         : { reasoning: reasoningOptions },
     );
 
@@ -3337,20 +4025,18 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
     console.log(`→ Total Payload (Fixed + History): ~${payloadTokens} tokens`);
     console.log(`[EXOVON TOKEN AUDIT]\n\n`);
 
-    const options = {
-      hostname: endpoint,
-      port: gatewayPort,
-      path: pathStr,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authHeaderKey}`,
-        'Content-Length': Buffer.byteLength(payload)
-      }
-    };
-
-    const httpModule = isHttps ? https : require('http');
-    const responseStream = await new Promise<any>((resolve, reject) => {
+    const requestStream = (bodyStr: string) => new Promise<any>((resolve, reject) => {
+      const options = {
+        hostname: endpoint,
+        port: gatewayPort,
+        path: pathStr,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${authHeaderKey}`,
+          'Content-Length': Buffer.byteLength(bodyStr)
+        }
+      };
       const req = httpModule.request(options, (res: any) => {
         if (res.statusCode && res.statusCode >= 400) {
           let errorData = '';
@@ -3368,9 +4054,49 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
         reject(err);
       });
       this._activeHttpRequest = req;
-      req.write(payload);
+      req.write(bodyStr);
       req.end();
     });
+
+    const httpModule = isHttps ? https : require('http');
+    let responseStream: any;
+    try {
+      responseStream = await requestStream(payload);
+    } catch (streamErr: any) {
+      const errMsg = String(streamErr?.message || '');
+      const hasImages = openAiMessages.some(
+        (m: any) => Array.isArray(m.content) && m.content.some((c: any) => c?.type === 'image_url')
+      );
+      if (hasImages && /image input is not supported|mmproj/i.test(errMsg)) {
+        this.onUpdate({
+          type: 'log',
+          text: '⚠️ Active model has no vision projector loaded — retrying without screenshot image bytes.',
+          logType: 'warning',
+        });
+        const strippedMessages = openAiMessages.map((m: any) => {
+          if (!Array.isArray(m.content)) return m;
+          const nextParts = m.content.map((c: any) =>
+            c?.type === 'image_url'
+              ? { type: 'text', text: '[Screenshot saved on disk; vision projector not loaded on active model]' }
+              : c
+          );
+          return { ...m, content: nextParts };
+        });
+        const retryPayload = JSON.stringify(
+          buildOpenAiPayload(
+            targetModel,
+            strippedMessages,
+            openAiTools,
+            isLocalTarget
+              ? { supportsRepeatPenalty, includeUsage: true, cachePrompt: supportsRepeatPenalty, sampling: localSampling, reasoning: reasoningOptions }
+              : { reasoning: reasoningOptions },
+          )
+        );
+        responseStream = await requestStream(retryPayload);
+      } else {
+        throw streamErr;
+      }
+    }
 
     let buffer = '';
     const toolCallAccumulator = new ToolCallAccumulator();
@@ -3556,24 +4282,9 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
 
       // 1. Valid or repairable JSON object
       if (trimmed.startsWith('{')) {
-        try {
-          return JSON.parse(trimmed);
-        } catch {
-          let repaired = trimmed;
-          if (!repaired.endsWith('}')) {
-            if ((repaired.match(/"/g) || []).length % 2 !== 0) {
-              repaired += '"';
-            }
-            repaired += '}';
-          }
-          try {
-            return JSON.parse(repaired);
-          } catch {
-            try {
-              const relaxed = repaired.replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":');
-              return JSON.parse(relaxed);
-            } catch {}
-          }
+        const lenient = parseLenientJsonArgs(trimmed);
+        if (Object.keys(lenient).length > 0) {
+          return lenient;
         }
       }
 
@@ -3706,7 +4417,7 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
 
     // --- PATTERN 5: Plain function call invocation (e.g. listDir(relativePath=".") or semanticSearch("query")) ---
     if (toolCalls.length === 0) {
-      const plainFuncRegex = /\b(listDir|viewFile|readFile|getChatHistory|semanticSearch|grepSearch|applyPatch|multiReplaceFileContent|createFile|deleteFile|submitPlan|editPlan|updatePlan|submitPlane|editPlane|updatePlane|runCommand|searchWeb|fetchWebPage|fetchUrl|readWebPage|scrapeWebPage|queryConstitution|updateConstitution|queryProjectMemory|queryGraph|querySemanticVector|readCoordination|updateCoordination|spawnSubAgent|deployToExovonCloud|openBrowserPreview|highlightBrowserElement|generateImage|getWorkspaceHash|sendTerminalInput|checkTerminalStatus|listAvailableTools|useSkill|readSkill|loadSkill|activateSkill)\s*\(([\s\S]*?)\)/gi;
+      const plainFuncRegex = /\b(listDir|viewFile|readFile|multiReadFiles|multi_read_files|getChatHistory|semanticSearch|grepSearch|applyPatch|multiReplaceFileContent|replaceFileContent|replace_file_content|multiReplaceFiles|multi_replace_files|createFile|writeFile|writeToFile|write_to_file|write_file|deleteFile|submitPlan|editPlan|updatePlan|submitPlane|editPlane|updatePlane|runCommand|searchWeb|fetchWebPage|fetchUrl|readWebPage|scrapeWebPage|queryConstitution|updateConstitution|queryProjectMemory|queryGraph|querySemanticVector|readCoordination|updateCoordination|spawnSubAgent|deployToExovonCloud|openBrowserPreview|highlightBrowserElement|browserNavigate|browserClick|browserType|browserMoveCursor|browserScroll|browserPressKey|browserReadPage|browserWait|browserScreenshot|browser_screenshot|screenshot|renderHtml|render_html|showHtml|show_html|inspectImage|inspect_image|viewImage|view_image|verifyHttpService|verify_http_service|verifyHttp|captureAppWindow|capture_app_window|generateImage|getWorkspaceHash|sendTerminalInput|checkTerminalStatus|killProcess|setTimer|cancelTimer|listAvailableTools|useSkill|readSkill|loadSkill|activateSkill)\s*\(([\s\S]*?)\)/gi;
       while ((match = plainFuncRegex.exec(cleanedText)) !== null) {
         const name = match[1];
         const argsStr = match[2].trim();
@@ -3746,10 +4457,23 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
             toolCalls.push({ name, args: { concept: rawVal } });
           } else if (name === 'spawnSubAgent') {
             toolCalls.push({ name, args: { taskDescription: rawVal } });
-          } else if (name === 'openBrowserPreview') {
+          } else if (name === 'openBrowserPreview' || name === 'browserNavigate') {
             toolCalls.push({ name, args: { url: rawVal } });
           } else if (name === 'highlightBrowserElement') {
             toolCalls.push({ name, args: { selector: rawVal } });
+          } else if (name === 'browserClick' || name === 'browserMoveCursor' || name === 'browserWait') {
+            toolCalls.push({ name, args: { selector: rawVal } });
+          } else if (name === 'browserPressKey') {
+            toolCalls.push({ name, args: { key: rawVal } });
+          } else if (name === 'browserScroll') {
+            toolCalls.push({ name, args: { direction: rawVal } });
+          } else if (name === 'killProcess') {
+            toolCalls.push({ name, args: { processId: rawVal } });
+          } else if (name === 'cancelTimer') {
+            toolCalls.push({ name, args: { timerId: rawVal } });
+          } else if (name === 'setTimer') {
+            const secNum = Number(rawVal);
+            toolCalls.push({ name, args: Number.isFinite(secNum) ? { seconds: secNum } : parseArgs(argsStr, name) });
           } else {
             toolCalls.push({ name, args: parseArgs(argsStr, name) });
           }

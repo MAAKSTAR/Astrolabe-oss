@@ -304,6 +304,12 @@ export async function activate(context: vscode.ExtensionContext) {
 	});
 	context.subscriptions.push(toggleAutoModeDisposable);
 
+	const toggleTelemetryTrayDisposable = vscode.commands.registerCommand('exovon.toggleTelemetryTray', () => {
+		vscode.commands.executeCommand('exovonhub.sidebar.focus');
+		sidebarProvider?.postMessage({ type: 'toggleTelemetryTray' });
+	});
+	context.subscriptions.push(toggleTelemetryTrayDisposable);
+
 	// Command to request state sync for Settings Webview
 	const triggerSettingsStateDisposable = vscode.commands.registerCommand('exovonhub.triggerSettingsState', () => {
 		sidebarProvider?.broadcastStateToSettings();

@@ -241,4 +241,30 @@ describe('ContextCompactionService', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('preserves detailed compaction summaries beyond 4,000 characters and lets the model choose length', async () => {
+    const detailedSummary = Array.from(
+      { length: 90 },
+      (_, idx) => `- File src/module_${idx}.rs: updated chunked noise sampler and mesher state #${idx} (${'detail '.repeat(8)})`,
+    ).join('\n');
+    expect(detailedSummary.length).toBeGreaterThan(6000);
+
+    const prompts = buildCompactionPrompts('User asked to optimize chunk generation.');
+    expect(prompts.systemPrompt).not.toContain('under 700 words');
+    expect(prompts.userPrompt).not.toContain('under 700 words');
+
+    const res = await compactConversationWithLlm({
+      model: 'local:Qwen4-35B',
+      messages: [
+        { id: '1', sender: 'user', text: 'Optimize chunk generation and meshing in src/' },
+        { id: '2', sender: 'agent', text: 'Implemented simplex noise and greedy meshing across all modules.' },
+      ],
+      customLlmCall: async () => detailedSummary,
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.compactedSummary.length).toBeGreaterThan(6000);
+    expect(res.compactedSummary).not.toContain('[session entry trimmed for memory budget]');
+    expect(res.compactedSummary).toBe(detailedSummary);
+  });
 });

@@ -28,12 +28,12 @@ export interface ProjectMemoryQueryArgs {
   sessionIndex?: number | string;
 }
 
-/** Strip raw base64 media payloads from text while keeping saved file path references intact. */
-export function sanitizeMemoryText(raw: string): string {
+/** Strip raw base64 media payloads from text while keeping saved file path references intact without truncating length. */
+export function stripMediaPayloadsOnly(raw: string): string {
   if (!raw) {
     return '';
   }
-  let cleaned = raw
+  return raw
     .replace(/!\[([^\]]*)\]\(data:(?:image|video)\/[^;)]+;base64,[A-Za-z0-9+/=\s]+\)/gi, (_m, alt) => {
       const label = String(alt || '').trim();
       return label ? `[Media Reference: ${label}]` : '[Media Reference]';
@@ -41,9 +41,13 @@ export function sanitizeMemoryText(raw: string): string {
     .replace(/<(?:img|video)\b[^>]*\bsrc=["']data:(?:image|video)\/[^"']+["'][^>]*>(?:<\/video>)?/gi, '[Media Reference]')
     .replace(/data:(?:image|video)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+/gi, '[Media Reference (base64 omitted)]')
     .trim();
+}
 
-  if (cleaned.length > MAX_SESSION_CHARS) {
-    cleaned = `${cleaned.slice(0, MAX_SESSION_CHARS)}\n...[session entry trimmed for memory budget]`;
+/** Strip raw base64 media payloads and apply session storage char budget for project_memory.json. */
+export function sanitizeMemoryText(raw: string, maxChars: number = MAX_SESSION_CHARS): string {
+  let cleaned = stripMediaPayloadsOnly(raw);
+  if (Number.isFinite(maxChars) && cleaned.length > maxChars) {
+    cleaned = `${cleaned.slice(0, maxChars)}\n...[session entry trimmed for memory budget]`;
   }
   return cleaned;
 }
@@ -118,10 +122,29 @@ export async function loadProjectMemoryStore(workspaceRoot: string): Promise<Pro
 }
 
 /** Build a lightweight index header (~120 tokens) instead of dumping full project memory into every system prompt. */
-export async function buildProjectMemoryIndex(workspaceRoot: string): Promise<string> {
+export async function buildProjectMemoryIndex(
+  workspaceRoot: string,
+  options?: { staticForKvCache?: boolean },
+): Promise<string> {
   if (!workspaceRoot) {
     return '';
   }
+  if (options?.staticForKvCache) {
+    return `
+
+<|PROJECT_MEMORY_INDEX|>
+File: ${MEMORY_REL_PATH}
+Description: ${MEMORY_DESCRIPTION}
+Do NOT assume past session notes are preloaded. Invoke \`queryProjectMemory\` ONLY when prior session history is needed:
+- queryProjectMemory(mode="count") — return total stored session count and metadata
+- queryProjectMemory(mode="list") — list all sessions (1-based index, timestamp, 1-line preview)
+- queryProjectMemory(mode="last") — return the latest session summary
+- queryProjectMemory(mode="recent", count=N) — return the last N session summaries
+- queryProjectMemory(mode="specific", index=K) — return session #K (1-based index)
+</|PROJECT_MEMORY_INDEX|>
+`;
+  }
+
   const store = await loadProjectMemoryStore(workspaceRoot);
   if (store.sessions.length === 0) {
     return '';

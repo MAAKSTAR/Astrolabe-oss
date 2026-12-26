@@ -6,52 +6,50 @@ let parseFileFn: any;
 
 function fallbackParseFile(filePath: string, fileContent: string): { symbols: SymbolNode[], edges: Edge[] } {
   const symbols: SymbolNode[] = [];
+  const seenIds = new Set<string>();
   const lines = fileContent.split('\n');
+  const ext = path.extname(filePath).toLowerCase();
+
+  const pushSym = (name: string, kind: string, lineNum: number) => {
+    if (!name || ['if', 'for', 'while', 'switch', 'catch', 'return', 'new', 'typeof'].includes(name)) return;
+    const id = `${filePath}:${name}:${lineNum}`;
+    if (seenIds.has(id)) return;
+    seenIds.add(id);
+    symbols.push({ id, filePath, name, kind, lineStart: lineNum, lineEnd: lineNum });
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const lineNum = i + 1;
 
-    // Functions / Methods: function foo, async function foo, def foo, fn foo
-    const fnMatch = line.match(/(?:async\s+)?(?:function\*?|def|fn)\s+([a-zA-Z0-9_$]+)/);
+    // Functions / Methods: function foo, async function foo, def foo, fn foo, func foo
+    const fnMatch = line.match(/(?:async\s+)?(?:function\*?|def|fn|func)\s+(?:\([^)]*\)\s+)?([a-zA-Z0-9_$]+)/);
     if (fnMatch) {
-      symbols.push({
-        id: `${filePath}:${fnMatch[1]}:${lineNum}`,
-        filePath,
-        name: fnMatch[1],
-        kind: 'function',
-        lineStart: lineNum,
-        lineEnd: lineNum
-      });
+      pushSym(fnMatch[1], 'function', lineNum);
       continue;
     }
 
     // Arrow functions / const funcs: const foo = (...) => or const foo = function
     const constFnMatch = line.match(/(?:export\s+)?(?:const|let|var)\s+([a-zA-Z0-9_$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[a-zA-Z0-9_$]+)\s*=>/);
     if (constFnMatch) {
-      symbols.push({
-        id: `${filePath}:${constFnMatch[1]}:${lineNum}`,
-        filePath,
-        name: constFnMatch[1],
-        kind: 'function',
-        lineStart: lineNum,
-        lineEnd: lineNum
-      });
+      pushSym(constFnMatch[1], 'function', lineNum);
       continue;
     }
 
-    // Classes / Structs / Interfaces: class Foo, interface Foo, struct Foo
-    const classMatch = line.match(/(?:export\s+)?(?:class|interface|struct|enum|type)\s+([a-zA-Z0-9_$]+)/);
+    // Classes / Structs / Interfaces / Enums / Types / Traits
+    const classMatch = line.match(/(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class|interface|struct|enum|type|trait|impl)\s+([a-zA-Z0-9_$]+)/);
     if (classMatch) {
-      symbols.push({
-        id: `${filePath}:${classMatch[1]}:${lineNum}`,
-        filePath,
-        name: classMatch[1],
-        kind: 'class',
-        lineStart: lineNum,
-        lineEnd: lineNum
-      });
+      pushSym(classMatch[1], 'class', lineNum);
       continue;
+    }
+
+    // Class / object method definitions: public async foo(bar) {
+    if (ext !== '.css') {
+      const methodMatch = line.match(/^\s*(?:public|private|protected|static|async|override|readonly|\s)*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\([^;{}]*\)\s*(?::\s*[^{=;]+)?\s*\{/);
+      if (methodMatch) {
+        pushSym(methodMatch[1], 'method', lineNum);
+        continue;
+      }
     }
   }
 
@@ -61,12 +59,11 @@ function fallbackParseFile(filePath: string, fileContent: string): { symbols: Sy
 function getParseFile() {
   if (parseFileFn) return parseFileFn;
   
-  const homeDir = process.env.HOME || '/home/maakstar';
+  const homeDir = process.env.HOME || process.env.USERPROFILE || '';
   const candidatePaths = [
     path.join(__dirname, '..', '..', '..', 'exovon-core', 'index.js'),
     path.join(__dirname, '..', 'exovon-core', 'index.js'),
-    path.join(homeDir, 'EXOVON_ECOSYSTEM', 'exovon-core', 'index.js'),
-    '/home/maakstar/EXOVON_ECOSYSTEM/exovon-core/index.js'
+    ...(homeDir ? [path.join(homeDir, 'EXOVON_ECOSYSTEM', 'exovon-core', 'index.js')] : []),
   ];
 
   for (const candidate of candidatePaths) {

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { classifyDiffusionModel } from './DiffusionChatService';
-import { sanitizeMemoryText } from './ProjectMemoryService';
+import { stripMediaPayloadsOnly } from './ProjectMemoryService';
 import { ThoughtAnswerStreamRouter } from './openAiStreamHelpers';
 import {
   CompactionProgressEvent,
@@ -9,8 +9,8 @@ import {
   StreamCompactionResult,
 } from './contextCompactionStream';
 
-const MAX_COMPACTION_INPUT_CHARS = 28000;
-const MAX_SINGLE_TURN_CHARS = 3500;
+const MAX_COMPACTION_INPUT_CHARS = 160000;
+const MAX_SINGLE_TURN_CHARS = 16000;
 
 export interface CompactableMessage {
   id?: string;
@@ -58,9 +58,9 @@ export function estimateTokenCount(text: string): number {
   return Math.max(1, Math.round(text.length / 3.8));
 }
 
-/** Strip raw base64 images/videos while preserving file paths and technical context. */
+/** Strip raw base64 images/videos while preserving file paths and technical context without hard-chopping at 4k chars. */
 export function stripMediaPayloadsForCompaction(raw: string): string {
-  return sanitizeMemoryText(raw || '');
+  return stripMediaPayloadsOnly(raw || '');
 }
 
 /** Remove internal chain-of-thought tags so only the clean compacted memory remains. */
@@ -159,7 +159,7 @@ export function buildCompactionPrompts(transcript: string): { systemPrompt: stri
     '- Conversational chatter, greetings, apologies, and redundant repetition',
     '- Verbose raw tool outputs or long directory listings once key facts are extracted',
     '- Superseded false starts and obsolete intermediate debugging noise',
-    'Output concise, structured markdown bullets under clear headings (under 700 words) for the final working-memory brief.',
+    'Output structured markdown under clear headings. Decide the appropriate length and detail level yourself so every essential technical detail, invariant, and decision stays intact — never truncate or drop critical context just to satisfy an artificial word count.',
   ].join('\n');
 
   const userPrompt = `Compact the following conversation context now. Preserve every necessary fact to continue working without re-reading old turns, and discard everything unnecessary:\n\n<CONVERSATION>\n${transcript}\n</CONVERSATION>`;
@@ -240,7 +240,7 @@ async function callActiveLlmForCompaction(
 ): Promise<StreamCompactionResult> {
   const config = vscode.workspace.getConfiguration('exovonhub');
   const configuredMaxTokens = config.get<number>('localMaxTokens');
-  const maxTokens = Math.max(4096, Math.min(8192, configuredMaxTokens || 4096));
+  const maxTokens = Math.max(8192, Math.min(16384, configuredMaxTokens || 16384));
 
   if (model.startsWith('gemini') || model.startsWith('gemma')) {
     const secretKey = context ? ((await context.secrets.get('EXOVON_PAT')) || '') : '';
@@ -309,7 +309,7 @@ export async function compactConversationWithLlm(params: CompactContextParams): 
     };
   }
 
-  const maxChars = Math.max(8000, Math.min(MAX_COMPACTION_INPUT_CHARS, Math.floor(maxContextTokens * 0.45 * 3.5)));
+  const maxChars = Math.max(24000, Math.min(MAX_COMPACTION_INPUT_CHARS, Math.floor(maxContextTokens * 0.65 * 3.5)));
   const { transcript, beforeTokens: transcriptTokens, anchorMessageId } = formatMessagesForCompaction(messages, maxChars);
   const beforeTokens = Math.max(transcriptTokens, Math.round(params.reportedContextTokens || 0));
 

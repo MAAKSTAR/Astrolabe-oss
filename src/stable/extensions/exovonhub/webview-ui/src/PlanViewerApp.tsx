@@ -255,7 +255,7 @@ export default function PlanViewerApp() {
 
   return (
     <div
-      className="min-h-screen bg-[#0d0d12] text-zinc-200 flex flex-col font-sans selection:bg-white/20 selection:text-white"
+      className="h-screen w-full overflow-hidden bg-[#101012] text-zinc-200 flex flex-col font-sans selection:bg-white/20 selection:text-white"
       onMouseUp={handleMouseUp}
     >
       {/* Floating Selection '+' Comment Button */}
@@ -274,7 +274,7 @@ export default function PlanViewerApp() {
               e.stopPropagation();
               setIsCommenting(true);
             }}
-            className="px-2.5 py-1 rounded-full bg-sky-500 hover:bg-sky-400 text-white flex items-center gap-1.5 shadow-2xl transition-transform hover:scale-105 cursor-pointer text-xs font-semibold"
+            className="px-2.5 py-1 rounded-full bg-zinc-100 hover:bg-white text-zinc-950 border border-white/20 flex items-center gap-1.5 shadow-2xl transition-transform hover:scale-105 cursor-pointer text-[11px] font-semibold"
             title="Add line comment"
           >
             <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z"/></svg>
@@ -286,11 +286,11 @@ export default function PlanViewerApp() {
       {/* Inline Comment Composer Popover */}
       {selectionPopup && isCommenting && (
         <div
-          className="selection-comment-control fixed z-50 bg-[#14141d]/95 backdrop-blur-xl border border-white/15 rounded-xl p-3 shadow-2xl w-80 font-sans animate-in zoom-in-95 duration-150"
+          className="selection-comment-control fixed z-50 bg-[#18181b]/95 backdrop-blur-xl border border-white/[0.12] rounded-xl p-3 shadow-2xl w-80 font-sans animate-in zoom-in-95 duration-150"
           style={{ left: Math.min(window.innerWidth - 340, Math.max(16, selectionPopup.x - 100)), top: Math.min(window.innerHeight - 180, selectionPopup.y + 35) }}
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="text-[11px] text-zinc-400 mb-1.5 truncate border-l-2 border-sky-400 pl-2 font-mono bg-white/[0.02] py-0.5">
+          <div className="text-[11px] text-zinc-400 mb-1.5 truncate border-l-2 border-emerald-400 pl-2 font-mono bg-white/[0.03] py-0.5 rounded-r">
             "{selectionPopup.text.slice(0, 50)}{selectionPopup.text.length > 50 ? '...' : ''}"
           </div>
           <textarea
@@ -302,7 +302,7 @@ export default function PlanViewerApp() {
               }
             }}
             placeholder="Add note or instruction on this line..."
-            className="w-full h-16 bg-zinc-950/90 border border-white/10 rounded-lg p-2 text-xs text-zinc-100 focus:outline-none focus:border-sky-500/60 resize-none mb-2 font-sans placeholder:text-zinc-500"
+            className="w-full h-16 bg-[#101012] border border-white/[0.08] rounded-lg p-2 text-xs text-zinc-100 focus:outline-none focus:border-white/25 resize-none mb-2 font-sans placeholder:text-zinc-500"
             autoFocus
           />
           <div className="flex items-center justify-between">
@@ -321,7 +321,7 @@ export default function PlanViewerApp() {
               <button
                 onClick={handleAddComment}
                 disabled={!commentDraft.trim()}
-                className="px-3 py-1 bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                className="px-3 py-1 bg-white hover:bg-zinc-200 disabled:opacity-40 text-zinc-950 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
               >
                 Save
               </button>
@@ -330,55 +330,57 @@ export default function PlanViewerApp() {
         </div>
       )}
 
-      {/* Centered Integrated Document Canvas */}
-      <div className="max-w-4xl w-full mx-auto px-4 py-6 md:px-8 md:py-8 flex-1 flex flex-col">
-        {/* Integrated Document Header Card */}
-        <div className="bg-zinc-900/60 backdrop-blur-xl border border-white/10 rounded-2xl p-4 md:p-5 mb-6 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <h1 className="text-base font-semibold text-zinc-100 tracking-tight flex items-center gap-2.5">
-              <span>{displayTitle}</span>
-              <span
-                className={`text-[10px] font-mono font-medium px-2 py-0.5 rounded-full border flex items-center gap-1.5 ${
-                  isApproved
-                    ? 'bg-emerald-950/60 text-emerald-400 border-emerald-800/50'
-                    : isRevising
-                    ? 'bg-amber-950/60 text-amber-400 border-amber-800/50 animate-pulse'
-                    : 'bg-white/5 text-zinc-400 border-white/10'
-                }`}
-              >
-                {isApproved ? 'Approved' : isRevising ? 'Revising Plan...' : 'Review Required'}
-              </span>
+      {/* Signature Astrolabe Sticky Action Header */}
+      <header className="shrink-0 z-30 bg-[#101012]/95 backdrop-blur-md border-b border-white/[0.08]">
+        <div className="max-w-4xl w-full mx-auto px-4 md:px-8 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="w-6 h-6 rounded-lg bg-white/[0.06] border border-white/[0.1] flex items-center justify-center shrink-0 text-zinc-300">
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"/></svg>
+            </span>
+            <h1 className="text-[13px] font-semibold text-zinc-100 tracking-tight truncate">
+              {displayTitle}
             </h1>
+            <span
+              className={`shrink-0 text-[10px] font-mono font-medium px-2 py-0.5 rounded-full border ${
+                isApproved
+                  ? 'bg-emerald-500/12 text-emerald-400 border-emerald-500/30'
+                  : isRevising
+                  ? 'bg-amber-500/12 text-amber-400 border-amber-500/30 animate-pulse'
+                  : 'bg-white/[0.05] text-zinc-400 border-white/[0.08]'
+              }`}
+            >
+              {isApproved ? 'Approved' : isRevising ? 'Revising...' : 'Review Required'}
+            </span>
           </div>
 
           {/* Action Controls */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
             {comments.length > 0 && (
-              <span className="px-2.5 py-1 rounded-lg bg-sky-950/50 text-sky-300 border border-sky-800/40 text-xs font-mono">
-                {comments.length} {comments.length === 1 ? 'Comment' : 'Comments'}
+              <span className="px-2 py-1 rounded-md bg-white/[0.06] text-zinc-200 border border-white/[0.1] text-[11px] font-mono">
+                {comments.length} {comments.length === 1 ? 'Note' : 'Notes'}
               </span>
             )}
 
             <button
               onClick={handleCopy}
-              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10 text-xs font-medium transition-all flex items-center gap-1.5 cursor-pointer backdrop-blur-sm"
+              className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] text-[11px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer"
               title="Copy Raw Markdown"
             >
-              <span>{copySuccess ? 'Copied!' : 'Copy Plan'}</span>
+              <span>{copySuccess ? 'Copied!' : 'Copy'}</span>
             </button>
 
             {!isApproved && (
               <>
                 <button
                   onClick={() => setIsRejecting(!isRejecting)}
-                  className="px-3.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10 text-xs font-medium transition-all cursor-pointer backdrop-blur-sm"
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] text-[11px] font-medium transition-colors cursor-pointer"
                 >
                   {isRejecting ? 'Cancel' : 'Request Changes'}
                 </button>
 
                 <button
                   onClick={handleApprove}
-                  className="px-4 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-xs transition-all shadow-sm active:scale-95 flex items-center gap-1.5 cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 font-semibold text-[11px] transition-all shadow-sm active:scale-95 flex items-center gap-1.5 cursor-pointer"
                 >
                   <span>Proceed & Execute</span>
                 </button>
@@ -386,43 +388,47 @@ export default function PlanViewerApp() {
             )}
           </div>
         </div>
+      </header>
 
-        {/* Reject / Feedback Drawer */}
-        {isRejecting && (
-          <div className="bg-zinc-900/70 backdrop-blur-xl border border-white/15 rounded-2xl p-4 mb-6 shadow-xl animate-in slide-in-from-top-2 duration-200">
-            <label className="block text-xs font-medium text-zinc-300 mb-2">
-              What modifications or adjustments should the agent make to this plan?
-              {comments.length > 0 && (
-                <span className="text-sky-400 ml-1.5 font-normal">
-                  ({comments.length} line {comments.length === 1 ? 'comment' : 'comments'} will be attached)
-                </span>
-              )}
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={feedback}
-                onChange={(e) => setFeedback(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && handleReject()}
-                placeholder="e.g. Do not touch file X, use existing helper method Y instead..."
-                className="flex-1 bg-zinc-950/90 border border-white/15 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-white/30 font-sans"
-                autoFocus
-              />
-              <button
-                onClick={handleReject}
-                disabled={!feedback.trim() && comments.length === 0}
-                className="px-4 py-2 bg-white hover:bg-zinc-200 disabled:opacity-40 text-zinc-950 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-              >
-                Send Feedback & Revise
-              </button>
+      {/* Dedicated Vertically Scrollable Canvas */}
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
+        <div className="max-w-4xl w-full mx-auto px-4 pt-5 pb-20 md:px-8 md:pt-6">
+          {/* Reject / Feedback Drawer */}
+          {isRejecting && (
+            <div className="glass-panel-dark rounded-xl p-4 mb-5 animate-in slide-in-from-top-2 duration-150">
+              <label className="block text-xs font-medium text-zinc-300 mb-2">
+                What modifications or adjustments should Astrolabe make to this plan?
+                {comments.length > 0 && (
+                  <span className="text-emerald-400 ml-1.5 font-normal">
+                    ({comments.length} line {comments.length === 1 ? 'comment' : 'comments'} attached)
+                  </span>
+                )}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={feedback}
+                  onChange={(e) => setFeedback(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleReject()}
+                  placeholder="e.g. Do not touch file X, use existing helper Y instead..."
+                  className="flex-1 bg-[#101012] border border-white/[0.1] rounded-lg px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-white/25 font-sans placeholder:text-zinc-500"
+                  autoFocus
+                />
+                <button
+                  onClick={handleReject}
+                  disabled={!feedback.trim() && comments.length === 0}
+                  className="px-3.5 py-2 bg-white hover:bg-zinc-200 disabled:opacity-40 text-zinc-950 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                >
+                  Send Feedback & Revise
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Main Rendered Document Container */}
-        <main className="flex-1 min-w-0">
-          {markdown ? (
-            <article ref={articleRef} className="bg-zinc-900/40 backdrop-blur-md border border-white/5 rounded-2xl p-6 md:p-8 space-y-4 leading-relaxed font-sans shadow-lg text-zinc-200">
+          {/* Main Rendered Document Container */}
+          <main className="min-w-0">
+            {markdown ? (
+              <article ref={articleRef} className="glass-panel-dark rounded-xl p-5 md:p-7 space-y-3.5 leading-relaxed font-sans text-[13px] text-zinc-300">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 rehypePlugins={[rehypeHighlight]}
@@ -583,16 +589,16 @@ export default function PlanViewerApp() {
 
               {/* Inline Line Comments & Plan Revision Thread */}
               {comments.length > 0 && (
-                <div className="mt-8 pt-6 border-t border-white/10 space-y-3">
+                <div className="mt-8 pt-6 border-t border-white/[0.08] space-y-3">
                   <div className="flex items-center justify-between">
                     <h3 className="text-xs font-semibold text-zinc-200 uppercase tracking-wider font-mono flex items-center gap-2">
-                      <svg className="w-3.5 h-3.5 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z"/></svg>
+                      <svg className="w-3.5 h-3.5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z"/></svg>
                       <span>Line Comments & Feedback ({comments.length})</span>
                     </h3>
                     {!isApproved && (
                       <button
                         onClick={handleReject}
-                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-white text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
+                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-zinc-200 text-zinc-950 text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
                       >
                         <span>Send Feedback to Agent</span>
                       </button>
@@ -600,9 +606,9 @@ export default function PlanViewerApp() {
                   </div>
                   <div className="space-y-2.5">
                     {comments.map((c, idx) => (
-                      <div key={c.id} className="p-3 rounded-xl bg-zinc-950/60 border border-white/10 text-xs shadow-sm">
+                      <div key={c.id} className="p-3 rounded-xl bg-[#101012] border border-white/[0.08] text-xs shadow-sm">
                         <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-1.5 font-mono">
-                          <span className="text-sky-400 font-semibold">Comment #{idx + 1}</span>
+                          <span className="text-emerald-400 font-semibold">Comment #{idx + 1}</span>
                           <div className="flex items-center gap-2">
                             <span>{c.timestamp}</span>
                             <button
@@ -614,7 +620,7 @@ export default function PlanViewerApp() {
                             </button>
                           </div>
                         </div>
-                        <div className="text-[11px] text-zinc-300 italic mb-2 border-l-2 border-sky-500/80 pl-2.5 py-1 bg-sky-950/20 rounded-r font-mono">
+                        <div className="text-[11px] text-zinc-300 italic mb-2 border-l-2 border-emerald-500/80 pl-2.5 py-1 bg-white/[0.03] rounded-r font-mono">
                           "{c.selectedText}"
                         </div>
                         <div className="text-zinc-100 font-sans leading-relaxed pl-1">{c.comment}</div>
@@ -638,7 +644,8 @@ export default function PlanViewerApp() {
               <p className="text-xs text-zinc-400 max-w-md">Click <strong>"Proceed & Execute"</strong> above to proceed, or highlight lines with your mouse to leave specific comments.</p>
             </div>
           )}
-        </main>
+          </main>
+        </div>
       </div>
     </div>
   );

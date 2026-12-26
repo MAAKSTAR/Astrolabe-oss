@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
-import type { Message, ToolCall, ChatThread } from './types'
+import type { Message, ToolCall, ChatThread, UserQuestionAnswer, TaskChecklistState } from './types'
 import { ChatScreen, inferModelKind } from './components/ChatScreen'
 import {
   resolveSavedModelPreference,
@@ -20,12 +20,16 @@ import { CortexCanvas } from './components/CortexCanvas'
 import { HubScreen } from './components/HubScreen'
 import { getVsCodeApi } from './vscodeApi'
 import { buildEffectiveHistory, type ContextFileItem } from './utils/dragDropContext'
+import { cleanupResolvedOrPendingUserQuestions, resolveUserQuestionInMessages } from './utils/userQuestionTimeline'
 import { computeThreadTokenStats } from './utils/threadTokenStats'
 import { resolveToolStepMeta } from './utils/toolStepMetadata'
 import { stripLeakedThoughtMarkup } from './utils/timelineBlocks'
 import type { SkillSummary } from './utils/slashCommandMatch'
+import type { QueuedPromptItem } from './components/QueuedMessagesBar'
 
 import { MotionStudioPanel } from './components/MotionStudioPanel'
+import { LiveTelemetryTray, type LiveTelemetrySnapshot } from './components/LiveTelemetryTray'
+import { applyAstrolabeUiPreferences, playCompletionChime } from './utils/uiPreferences'
 
 type LocalModelEntry = {
   id: string;
@@ -88,6 +92,8 @@ export default function App() {
   const [activeDiffusionModel, setActiveDiffusionModel] = useState<string>('');
   const [activeDiffusionResolution, setActiveDiffusionResolution] = useState<string>('');
   const [activeDiffusionModality, setActiveDiffusionModality] = useState<string>('');
+  const [taskChecklist, setTaskChecklist] = useState<TaskChecklistState | null>(null);
+  const taskCompletionSoundsRef = useRef<boolean>(true);
   const activeDiffusionModalityRef = useRef<string>(activeDiffusionModality);
   useEffect(() => {
     activeDiffusionModalityRef.current = activeDiffusionModality;
@@ -137,6 +143,8 @@ export default function App() {
   const [isThreadsSidebarOpen, setIsThreadsSidebarOpen] = useState<boolean>(false);
 
   const [isLoadingThread, setIsLoadingThread] = useState<boolean>(false);
+  const [isTelemetryTrayOpen, setIsTelemetryTrayOpen] = useState<boolean>(false);
+  const [liveTelemetry, setLiveTelemetry] = useState<LiveTelemetrySnapshot | null>(null);
   const [planLevel, setPlanLevel] = useState<'none' | 'auto' | 'strict'>('auto');
   const [inspectorActive, setInspectorActive] = useState<boolean>(false);
 
@@ -152,6 +160,10 @@ export default function App() {
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('auto');
   const [discoveredSkills, setDiscoveredSkills] = useState<SkillSummary[]>([]);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedPromptItem[]>([]);
+  const queuedMessagesRef = useRef<QueuedPromptItem[]>([]);
+  queuedMessagesRef.current = queuedMessages;
+  const activeRunWasCancelledRef = useRef(false);
 
   const stripBaseLower = (val?: string) =>
     String(val || '')
@@ -253,7 +265,7 @@ export default function App() {
 
   const flushSaveMessages = (threadId: string | null, msgs: Message[]) => {
     if (!threadId || msgs.length === 0 || !vscodeApi) return;
-    const msgsToSave = msgs.filter(m => m.id !== 'welcome' && !m.isFileApproval && !m.isCommandApproval && !m.isPlanReview).map(msg => {
+    const msgsToSave = msgs.filter(m => m.id !== 'welcome' && !m.isFileApproval && !m.isCommandApproval && !m.isPlanReview && !(m.isUserQuestion && m.userQuestionStatus === 'pending')).map(msg => {
       const copy = { ...msg };
       if (copy.fileDetailsToApprove) copy.fileDetailsToApprove = undefined;
       if (copy.commandToApprove) copy.commandToApprove = undefined;
@@ -301,26 +313,49 @@ export default function App() {
     };
   }, [activeThreadId]);
 
-  // Save latest messages to SQLite with smooth debounce
+  // Save latest messages to SQLite with smooth debounce (do NOT flush synchronously on every streamed token)
   useEffect(() => {
     if (activeThreadId && messages.length > 0 && vscodeApi) {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
-      
+
       debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
         flushSaveMessages(activeThreadId, messages);
-      }, 500); // 500ms responsive debounce
+      }, 500);
     }
-    
+
     return () => {
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
-        // Guarantee pending work is not dropped when messages state updates rapidly
-        flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
       }
     };
   }, [messages, activeThreadId]);
+
+  const clearMidTurnQueueState = () => {
+    queuedMessagesRef.current = [];
+    setQueuedMessages([]);
+    vscodeApi?.postMessage({ command: 'clearMidTurnQueue' });
+  };
+
+  const handleRemoveQueuedMessage = (id: string) => {
+    const next = queuedMessagesRef.current.filter((item) => item.id !== id);
+    queuedMessagesRef.current = next;
+    setQueuedMessages(next);
+    vscodeApi?.postMessage({ command: 'removeMidTurnMessage', id });
+  };
+
+  const handleEditQueuedMessage = (id: string, newText: string) => {
+    const trimmed = newText.trim();
+    if (!trimmed) return;
+    const next = queuedMessagesRef.current.map((item) =>
+      item.id === id ? { ...item, promptText: trimmed } : item,
+    );
+    queuedMessagesRef.current = next;
+    setQueuedMessages(next);
+    vscodeApi?.postMessage({ command: 'editMidTurnMessage', id, promptText: trimmed });
+  };
 
   const handleClearChat = () => {
     if (debounceTimerRef.current) {
@@ -329,6 +364,7 @@ export default function App() {
         flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
       }
     }
+    clearMidTurnQueueState();
     lastSavedStateRef.current = {};
     if (vscodeApi) {
       vscodeApi.postMessage({ command: 'createNewThread' });
@@ -347,6 +383,7 @@ export default function App() {
         flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
       }
     }
+    clearMidTurnQueueState();
     setIsLoadingThread(true);
     lastSavedStateRef.current = {};
     vscodeApi.postMessage({ command: 'loadChatThread', threadId });
@@ -463,12 +500,39 @@ export default function App() {
           if (Array.isArray(message.discoveredSkills)) {
             setDiscoveredSkills(message.discoveredSkills);
           }
+          if (message.taskChecklist && Array.isArray(message.taskChecklist.tasks)) {
+            setTaskChecklist({
+              tasks: message.taskChecklist.tasks,
+              taskFilePath: message.taskChecklist.taskFilePath || '.exovon/task.md',
+            });
+          } else if (message.taskChecklist === null) {
+            setTaskChecklist(null);
+          }
+          if (typeof message.taskCompletionSounds === 'boolean') {
+            taskCompletionSoundsRef.current = message.taskCompletionSounds;
+          }
+          if (typeof message.verboseThinkingLogs === 'boolean') {
+            document.documentElement.dataset.astrolabeVerboseThinking = message.verboseThinkingLogs ? 'on' : 'off';
+          }
+          applyAstrolabeUiPreferences({
+            chatTheme: message.chatTheme,
+            codeBlockFontSize: message.codeBlockFontSize,
+            microAnimations: message.microAnimations,
+          });
           break;
         }
 
         case 'skillsUpdated':
           if (Array.isArray(message.discoveredSkills)) {
             setDiscoveredSkills(message.discoveredSkills);
+          }
+          if (message.taskChecklist && Array.isArray(message.taskChecklist.tasks)) {
+            setTaskChecklist({
+              tasks: message.taskChecklist.tasks,
+              taskFilePath: message.taskChecklist.taskFilePath || '.exovon/task.md',
+            });
+          } else if (message.taskChecklist === null) {
+            setTaskChecklist(null);
           }
           if (message.createdSkillId) {
             setSelectedSkills(prev => (
@@ -483,6 +547,7 @@ export default function App() {
           if (message.modelPreferences && typeof message.modelPreferences === 'object') {
             setModelPreferences(message.modelPreferences);
           }
+          break;
           break;
 
         case 'contextFilesPicked':
@@ -710,6 +775,13 @@ export default function App() {
           if (message.promptTokens) {
             setCurrentContextTokens(message.promptTokens);
           }
+          setLiveTelemetry(prev => ({
+            ...(prev ?? { phase: 'prefilling', updatedAt: Date.now() }),
+            phase: 'prefilling',
+            ...(typeof message.promptTokens === 'number' ? { promptTokens: message.promptTokens } : {}),
+            ...(typeof message.promptProcessed === 'number' ? { promptProcessed: message.promptProcessed } : {}),
+            updatedAt: Date.now(),
+          }));
           if (!message.messageId) break;
           setMessages(prev => {
             const copy = [...prev];
@@ -723,6 +795,12 @@ export default function App() {
             }
             return copy;
           });
+          break;
+
+        case 'agentTelemetry':
+          if (message.telemetry) {
+            setLiveTelemetry(message.telemetry);
+          }
           break;
 
         case 'agentMetrics': {
@@ -907,6 +985,7 @@ export default function App() {
         case 'contextCleared':
           setIsCompactingContext(false);
           setCurrentContextTokens(0);
+          lastSavedStateRef.current = {};
           setMessages(prev => {
             const hasTail = prev.some(m => m.id !== 'welcome') && prev[prev.length - 1]?.contextMarkerType !== 'cleared';
             if (!hasTail) {
@@ -927,6 +1006,7 @@ export default function App() {
 
         case 'contextPruned':
           setIsCompactingContext(false);
+          lastSavedStateRef.current = {};
           if (message.estimatedTokens !== undefined) {
             setCurrentContextTokens(message.estimatedTokens);
           }
@@ -1228,6 +1308,16 @@ export default function App() {
           });
           break;
           
+        case 'agentTaskList':
+          if (Array.isArray(message.tasks)) {
+            setTaskChecklist(
+              message.tasks.length > 0
+                ? { tasks: message.tasks, taskFilePath: message.taskFilePath || '.exovon/task.md' }
+                : null,
+            );
+          }
+          break;
+
         case 'agentPlanUpdate':
           setIsPreempting(false);
           if (!message.messageId) break;
@@ -1279,7 +1369,64 @@ export default function App() {
           ]);
           break;
 
+        case 'agentMidTurnDispatched': {
+          const dispatchedIds = new Set<string>(Array.isArray(message.ids) ? message.ids : []);
+          if (dispatchedIds.size > 0) {
+            const nextQueue = queuedMessagesRef.current.filter((item) => !dispatchedIds.has(item.id));
+            queuedMessagesRef.current = nextQueue;
+            setQueuedMessages(nextQueue);
+          }
+          const dispatchedItems: Array<{
+            id: string;
+            prompt: string;
+            images?: string[];
+            contextFiles?: string[];
+            skills?: string[];
+          }> = Array.isArray(message.items) ? message.items : [];
+          const nextMsgId = typeof message.nextMessageId === 'string' && message.nextMessageId
+            ? message.nextMessageId
+            : generateMessageId('agent');
+          const prevMsgId = typeof message.previousMessageId === 'string' ? message.previousMessageId : '';
+
+          setMessages((prev) => {
+            const copy = [...prev];
+            if (prevMsgId) {
+              const prevIdx = copy.findIndex((m) => m.id === prevMsgId);
+              if (prevIdx !== -1 && !copy[prevIdx].endTime) {
+                copy[prevIdx] = { ...copy[prevIdx], endTime: Date.now() };
+              }
+            }
+            const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            for (const item of dispatchedItems) {
+              copy.push({
+                id: item.id || generateMessageId('user'),
+                sender: 'user',
+                text: item.prompt,
+                images: item.images,
+                contextFiles: item.contextFiles && item.contextFiles.length > 0 ? item.contextFiles : undefined,
+                skills: item.skills && item.skills.length > 0 ? item.skills : undefined,
+                timestamp: nowLabel,
+              });
+            }
+            copy.push({
+              id: nextMsgId,
+              sender: 'agent',
+              text: '',
+              timestamp: nowLabel,
+              startTime: Date.now(),
+            } as ExtendedMessage);
+            return copy;
+          });
+          setTimeout(() => {
+            if (activeThreadIdRef.current) {
+              flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
+            }
+          }, 40);
+          break;
+        }
+
         case 'agentCancelled':
+          activeRunWasCancelledRef.current = true;
           setIsAgentThinking(false);
           setStopClicks(0);
           setMessages(prev => {
@@ -1317,7 +1464,7 @@ export default function App() {
                 break;
               }
             }
-            return copy;
+            return cleanupResolvedOrPendingUserQuestions(copy);
           });
           setTimeout(() => {
             if (activeThreadIdRef.current) {
@@ -1326,7 +1473,13 @@ export default function App() {
           }, 40);
           break;
 
-        case 'agentComplete':
+        case 'agentComplete': {
+          setLiveTelemetry(prev => prev ? { ...prev, phase: 'idle', updatedAt: Date.now() } : prev);
+          const skipQueuedAutoSend = activeRunWasCancelledRef.current || Boolean(message.cancelled);
+          if (!skipQueuedAutoSend && taskCompletionSoundsRef.current) {
+            playCompletionChime();
+          }
+          activeRunWasCancelledRef.current = false;
           setIsAgentThinking(false);
           setStopClicks(0);
           setMessages(prev => {
@@ -1376,18 +1529,49 @@ export default function App() {
                 if (msgUpdated) copy[i] = msgCopy;
               }
             }
-            return copy;
+            return cleanupResolvedOrPendingUserQuestions(copy);
           });
-          setTimeout(() => {
-            if (activeThreadIdRef.current) {
-              flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
-            }
-          }, 40);
+          if (!skipQueuedAutoSend && queuedMessagesRef.current.length > 0) {
+            const [nextQueued, ...remainingQueue] = queuedMessagesRef.current;
+            queuedMessagesRef.current = remainingQueue;
+            setQueuedMessages(remainingQueue);
+            setTimeout(() => {
+              if (activeThreadIdRef.current) {
+                flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
+              }
+              dispatchPromptTurn(nextQueued, remainingQueue);
+            }, 20);
+          } else {
+            setTimeout(() => {
+              if (activeThreadIdRef.current) {
+                flushSaveMessages(activeThreadIdRef.current, messagesRef.current);
+              }
+            }, 40);
+          }
           break;
+        }
 
         case 'agentSpeculativeDiffs':
           if (message.diffs) {
             setSpeculativeDiffs(message.diffs);
+          }
+          break;
+
+        case 'agentTurnDiff':
+          if (message.turnDiff) {
+            setMessages(prev => {
+              const copy = [...prev];
+              let targetIdx = message.messageId
+                ? copy.findIndex(m => m.id === message.messageId)
+                : -1;
+              if (targetIdx === -1) {
+                targetIdx = copy.map(m => m.sender).lastIndexOf('agent');
+              }
+              if (targetIdx !== -1 && copy[targetIdx]?.sender === 'agent') {
+                copy[targetIdx] = { ...copy[targetIdx], turnDiff: message.turnDiff };
+              }
+              return copy;
+            });
           }
           break;
 
@@ -1673,6 +1857,42 @@ export default function App() {
           ]);
           break;
 
+        case 'userQuestionRequested':
+          if (message.prompt && message.questionId) {
+            setMessages(prev => {
+              const cleaned = cleanupResolvedOrPendingUserQuestions(
+                prev.filter(m => !(m.isUserQuestion && m.userQuestionPrompt?.questionId === message.questionId))
+              );
+              return [
+                ...cleaned,
+                {
+                  id: message.questionId,
+                  sender: 'agent',
+                  text: '',
+                  timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                  isUserQuestion: true,
+                  parentMessageId: typeof message.messageId === 'string' ? message.messageId : undefined,
+                  userQuestionPrompt: message.prompt,
+                  userQuestionStatus: 'pending',
+                },
+              ];
+            });
+          }
+          break;
+
+        case 'userQuestionResolved':
+          if (message.questionId) {
+            setMessages(prev =>
+              resolveUserQuestionInMessages(prev, {
+                questionId: String(message.questionId),
+                cancelled: Boolean(message.cancelled),
+                answers: Array.isArray(message.answers) ? message.answers : [],
+                parentMessageId: typeof message.messageId === 'string' ? message.messageId : undefined,
+              })
+            );
+          }
+          break;
+
         case 'chatThreadsLoaded':
           if (message.threads) {
             setChatThreads(message.threads);
@@ -1682,6 +1902,7 @@ export default function App() {
           }
           break;
         case 'newThreadCreated':
+          clearMidTurnQueueState();
           setIsLoadingThread(false);
           setCurrentContextTokens(0);
           if (message.threadId) {
@@ -1698,6 +1919,7 @@ export default function App() {
           }
           break;
         case 'chatHistoryLoaded':
+          clearMidTurnQueueState();
           setIsLoadingThread(false);
           if (message.threadId) {
             setActiveThreadId(message.threadId);
@@ -1782,6 +2004,9 @@ export default function App() {
           break;
         case 'openHistory':
           setIsThreadsSidebarOpen(true);
+          break;
+        case 'toggleTelemetryTray':
+          setIsTelemetryTrayOpen(prev => !prev);
           break;
         case 'toggleAutoMode':
           // Auto mode toggle event from native sidebar
@@ -1884,7 +2109,110 @@ export default function App() {
     });
   };
 
-  // Action: User submits prompt in Chat
+  const dispatchPromptTurn = (
+    payload: {
+      promptText: string;
+      images: string[];
+      contextFiles: ContextFileItem[];
+      skills: string[];
+    },
+    remainingMidTurnQueue: QueuedPromptItem[] = []
+  ) => {
+    activeRunWasCancelledRef.current = false;
+
+    // Ensure active thread ID exists synchronously so no messages are dropped
+    let currentThreadId = activeThreadIdRef.current || activeThreadId;
+    if (!currentThreadId) {
+      currentThreadId = `thread-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setActiveThreadId(currentThreadId);
+      activeThreadIdRef.current = currentThreadId;
+    }
+
+    const userMsgId = generateMessageId('user');
+    const agentId = generateMessageId('agent');
+
+    const imagesToSubmit = [...payload.images];
+    const filesToSubmit = [...payload.contextFiles];
+    const skillsToSubmit = Array.from(new Set([...payload.skills]));
+    const { previousMessages: effectiveHistory } = buildEffectiveHistory(messagesRef.current);
+
+    const userMsg: Message = {
+      id: userMsgId,
+      sender: 'user',
+      text: payload.promptText,
+      images: imagesToSubmit,
+      contextFiles: filesToSubmit.length > 0 ? filesToSubmit.map(f => f.name) : undefined,
+      skills: skillsToSubmit.length > 0 ? skillsToSubmit : undefined,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+
+    // Use flushSync to guarantee state and DOM are fully committed before triggering backend.
+    flushSync(() => {
+      setInputValue('');
+      setAttachedImages([]);
+      setSelectedContextFiles([]);
+      setSelectedSkills([]);
+      setIsAgentThinking(true);
+
+      const effectiveModel = selectedModel || (activeDiffusionModel && !activeLocalModel ? `diffusion:${activeDiffusionModel}` : (activeLocalModel ? `local:${activeLocalModel}` : ''));
+      const visualMeta = resolveVisualModelMeta(effectiveModel, availableLocalModels, activeDiffusionModality);
+      const isDiff = visualMeta.isVisual;
+      const agentPlaceholderMsg: ExtendedMessage = {
+        id: agentId,
+        sender: 'agent',
+        text: '',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        startTime: Date.now(),
+        isGeneratingImage: isDiff,
+        generatedImagePrompt: isDiff ? payload.promptText : undefined,
+        generatingModelName: isDiff ? (effectiveModel || activeDiffusionModel || activeLocalModel) : undefined,
+        generatingMediaType: isDiff ? (visualMeta.isVideo ? 'video' : 'image') : undefined
+      };
+
+      setMessages(prev => [...prev, userMsg, agentPlaceholderMsg]);
+    });
+
+    flushSaveMessages(currentThreadId, [...messagesRef.current]);
+
+    if (vscodeApi) {
+      const effectiveModel = selectedModel || (activeDiffusionModel && !activeLocalModel ? `diffusion:${activeDiffusionModel}` : (activeLocalModel ? `local:${activeLocalModel}` : ''));
+      const visualMeta = resolveVisualModelMeta(effectiveModel, availableLocalModels, activeDiffusionModality);
+      const isDiff = visualMeta.isVisual;
+      vscodeApi.postMessage({
+        command: 'initiateAgent',
+        mode: 'architect',
+        model: effectiveModel || undefined,
+        isDiffusion: isDiff,
+        modality: isDiff ? visualMeta.modality : undefined,
+        resolution: isDiff ? (activeDiffusionResolution || undefined) : undefined,
+        prompt: payload.promptText,
+        contextFiles: filesToSubmit.map(f => f.path || f.name),
+        skills: skillsToSubmit,
+        planLevel,
+        images: imagesToSubmit,
+        reasoningMode,
+        reasoningEffort,
+        messageId: agentId,
+        threadId: currentThreadId,
+        messages: effectiveHistory
+      });
+
+      for (const queued of remainingMidTurnQueue) {
+        vscodeApi.postMessage({
+          command: 'enqueueMidTurnMessage',
+          item: {
+            id: queued.id,
+            prompt: queued.promptText,
+            images: queued.images,
+            contextFiles: queued.contextFiles.map(f => f.path || f.name),
+            skills: queued.skills,
+          },
+        });
+      }
+    }
+  };
+
+  // Action: User submits prompt in Chat (or queues mid-turn when agent is busy)
   const handleSendMessage = (textToSend?: string) => {
     const rawPrompt = textToSend || inputValue;
     const trimmedRaw = rawPrompt.trim();
@@ -1898,7 +2226,7 @@ export default function App() {
       handleClearContext();
       return;
     }
-    if ((!trimmedRaw && attachedImages.length === 0 && selectedContextFiles.length === 0 && selectedSkills.length === 0) || isAgentThinking) return;
+    if (!trimmedRaw && attachedImages.length === 0 && selectedContextFiles.length === 0 && selectedSkills.length === 0) return;
     const promptText =
       trimmedRaw ||
       (selectedSkills.length > 0
@@ -1907,89 +2235,45 @@ export default function App() {
           ? 'Inspect and analyze the attached context file(s).'
           : '');
 
-    // Ensure active thread ID exists synchronously so no messages are dropped
-    let currentThreadId = activeThreadId;
-    if (!currentThreadId) {
-      currentThreadId = `thread-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      setActiveThreadId(currentThreadId);
-      activeThreadIdRef.current = currentThreadId;
-    }
-
-    const userMsgId = generateMessageId('user');
-    const agentId = generateMessageId('agent');
-
-    // Capture attachments, tagged skills, and effective compacted/un-cleared history before updating DOM
     const imagesToSubmit = [...attachedImages];
     const filesToSubmit = [...selectedContextFiles];
     const skillsToSubmit = Array.from(new Set([...selectedSkills]));
-    const { previousMessages: effectiveHistory } = buildEffectiveHistory(messagesRef.current);
 
-    const userMsg: Message = {
-      id: userMsgId,
-      sender: 'user',
-      text: promptText,
-      images: imagesToSubmit,
-      contextFiles: filesToSubmit.length > 0 ? filesToSubmit.map(f => f.name) : undefined,
-      skills: skillsToSubmit.length > 0 ? skillsToSubmit : undefined,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-
-    // Use flushSync to guarantee state and DOM are fully committed before triggering backend.
-    // This fixes the React batching race condition where rapid backend stream replies would
-    // mistakenly fetch the previous state's last agent message.
-    flushSync(() => {
+    if (isAgentThinking) {
+      const queuedItem: QueuedPromptItem = {
+        id: generateMessageId('queued'),
+        promptText,
+        images: imagesToSubmit,
+        contextFiles: filesToSubmit,
+        skills: skillsToSubmit,
+        createdAt: Date.now(),
+      };
+      const nextQueue = [...queuedMessagesRef.current, queuedItem];
+      queuedMessagesRef.current = nextQueue;
+      setQueuedMessages(nextQueue);
       setInputValue('');
       setAttachedImages([]);
       setSelectedContextFiles([]);
       setSelectedSkills([]);
-      setIsAgentThinking(true);
-
-      // Append initial agent response structure WITHOUT hardcoded plans
-      const effectiveModel = selectedModel || (activeDiffusionModel && !activeLocalModel ? `diffusion:${activeDiffusionModel}` : (activeLocalModel ? `local:${activeLocalModel}` : ''));
-      const visualMeta = resolveVisualModelMeta(effectiveModel, availableLocalModels, activeDiffusionModality);
-      const isDiff = visualMeta.isVisual;
-      const agentPlaceholderMsg: ExtendedMessage = {
-        id: agentId,
-        sender: 'agent',
-        text: '',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        startTime: Date.now(),
-        isGeneratingImage: isDiff,
-        generatedImagePrompt: isDiff ? promptText : undefined,
-        generatingModelName: isDiff ? (effectiveModel || activeDiffusionModel || activeLocalModel) : undefined,
-        generatingMediaType: isDiff ? (visualMeta.isVideo ? 'video' : 'image') : undefined
-      };
-      
-      setMessages(prev => [...prev, userMsg, agentPlaceholderMsg]);
-    });
-
-    // Immediate save of user prompt to persistent store
-    flushSaveMessages(currentThreadId, [...messagesRef.current]);
-
-    // Call Backend Extension
-    if (vscodeApi) {
-      const effectiveModel = selectedModel || (activeDiffusionModel && !activeLocalModel ? `diffusion:${activeDiffusionModel}` : (activeLocalModel ? `local:${activeLocalModel}` : ''));
-      const visualMeta = resolveVisualModelMeta(effectiveModel, availableLocalModels, activeDiffusionModality);
-      const isDiff = visualMeta.isVisual;
-      vscodeApi.postMessage({
-        command: 'initiateAgent',
-        mode: 'architect',
-        model: effectiveModel || undefined,
-        isDiffusion: isDiff,
-        modality: isDiff ? visualMeta.modality : undefined,
-        resolution: isDiff ? (activeDiffusionResolution || undefined) : undefined,
-        prompt: promptText,
-        contextFiles: filesToSubmit.map(f => f.path || f.name),
-        skills: skillsToSubmit,
-        planLevel,
-        images: imagesToSubmit,
-        reasoningMode,
-        reasoningEffort,
-        messageId: agentId,
-        threadId: currentThreadId,
-        messages: effectiveHistory
+      vscodeApi?.postMessage({
+        command: 'enqueueMidTurnMessage',
+        item: {
+          id: queuedItem.id,
+          prompt: queuedItem.promptText,
+          images: queuedItem.images,
+          contextFiles: queuedItem.contextFiles.map(f => f.path || f.name),
+          skills: queuedItem.skills,
+        },
       });
+      return;
     }
+
+    dispatchPromptTurn({
+      promptText,
+      images: imagesToSubmit,
+      contextFiles: filesToSubmit,
+      skills: skillsToSubmit,
+    });
   };
 
   // Global capture for clipboard shortcuts (Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+A) to guarantee native execution in inputs
@@ -2070,6 +2354,16 @@ export default function App() {
         </div>
       </nav>
 
+      {isTelemetryTrayOpen && (
+        <div className="mb-2 shrink-0">
+          <LiveTelemetryTray
+            telemetry={liveTelemetry}
+            open={isTelemetryTrayOpen}
+            onClose={() => setIsTelemetryTrayOpen(false)}
+          />
+        </div>
+      )}
+
       {/* MAIN CONTAINER */}
       <main className="flex-1 overflow-hidden flex flex-col relative" role="tabpanel" id={`tabpanel-${activeTab}`}>
         
@@ -2107,6 +2401,7 @@ export default function App() {
             inspectorActive={inspectorActive}
             attachedImages={attachedImages}
             setAttachedImages={setAttachedImages}
+            taskChecklist={taskChecklist}
             quotaInfo={quotaInfo}
             activeLocalModel={activeLocalModel}
             activeDiffusionModel={activeDiffusionModel}
@@ -2121,6 +2416,10 @@ export default function App() {
             discoveredSkills={discoveredSkills}
             selectedSkills={selectedSkills}
             setSelectedSkills={setSelectedSkills}
+            queuedMessages={queuedMessages}
+            onEditQueuedMessage={handleEditQueuedMessage}
+            onRemoveQueuedMessage={handleRemoveQueuedMessage}
+            onClearQueuedMessages={clearMidTurnQueueState}
             onChangeReasoningMode={(nextMode: ReasoningMode) => {
               const clamped = clampReasoningSelection(nextMode, reasoningEffort, reasoningCapabilities);
               setReasoningMode(clamped.mode);
@@ -2159,6 +2458,36 @@ export default function App() {
             handlePlanApproval={(approved: boolean) => {
               setMessages(prev => prev.filter(msg => !msg.isPlanReview));
               vscodeApi?.postMessage({ command: 'respondToPlanApproval', approved });
+            }}
+            onSubmitUserQuestion={(questionId: string, answers: UserQuestionAnswer[]) => {
+              setMessages(prev =>
+                resolveUserQuestionInMessages(prev, {
+                  questionId,
+                  cancelled: false,
+                  answers,
+                })
+              );
+              vscodeApi?.postMessage({
+                command: 'respondToUserQuestion',
+                questionId,
+                cancelled: false,
+                answers,
+              });
+            }}
+            onDismissUserQuestion={(questionId: string) => {
+              setMessages(prev =>
+                resolveUserQuestionInMessages(prev, {
+                  questionId,
+                  cancelled: true,
+                  answers: [],
+                })
+              );
+              vscodeApi?.postMessage({
+                command: 'respondToUserQuestion',
+                questionId,
+                cancelled: true,
+                answers: [],
+              });
             }}
           />
           )

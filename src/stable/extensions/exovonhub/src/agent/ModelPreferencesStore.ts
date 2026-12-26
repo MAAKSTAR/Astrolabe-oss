@@ -33,8 +33,10 @@ export interface ModelTuningPreference {
     lazyMode?: 'auto' | 'on' | 'off';
     offloadPleToCpu?: boolean;
     plePath?: string;
+    mmprojPath?: string;
     overrideTensor?: string;
     speculativeType?: string;
+    specDraftModel?: string;
     specDraftNMax?: number;
     specDraftNMin?: number;
     lookupCachePath?: string;
@@ -182,8 +184,10 @@ export function saveModelPreference(
     const normalizedLazyMode = normalizeLazyMode(rawPref.lazyMode, rawPref.lazy_mode);
     const normalizedOffloadPleToCpu = pickDefined(rawPref.offloadPleToCpu, rawPref.offload_ple_to_cpu);
     const normalizedPlePath = pickNonEmptyString(rawPref.plePath, rawPref.ple_path);
+    const normalizedMmprojPath = pickNonEmptyString(rawPref.mmprojPath, rawPref.mmproj_path);
     const normalizedOverrideTensor = pickNonEmptyString(rawPref.overrideTensor, rawPref.override_tensor);
     const normalizedSpeculativeType = pickNonEmptyString(rawPref.speculativeType, rawPref.speculative_type);
+    const normalizedSpecDraftModel = pickNonEmptyString(rawPref.specDraftModel, rawPref.spec_draft_model);
     const normalizedSpecDraftNMax = pickInt(rawPref.specDraftNMax, rawPref.spec_draft_n_max);
     const normalizedSpecDraftNMin = pickInt(rawPref.specDraftNMin, rawPref.spec_draft_n_min);
     const normalizedLookupCachePath = pickNonEmptyString(rawPref.lookupCachePath, rawPref.lookup_cache_path);
@@ -206,10 +210,13 @@ export function saveModelPreference(
         'offload_ple_to_cpu',
         'plePath',
         'ple_path',
+        'mmproj_path',
         'overrideTensor',
         'override_tensor',
         'speculativeType',
         'speculative_type',
+        'specDraftModel',
+        'spec_draft_model',
         'specDraftNMax',
         'spec_draft_n_max',
         'specDraftNMin',
@@ -242,8 +249,10 @@ export function saveModelPreference(
         ...(normalizedLazyMode !== undefined ? { lazyMode: normalizedLazyMode } : {}),
         ...(normalizedOffloadPleToCpu !== undefined ? { offloadPleToCpu: normalizedOffloadPleToCpu } : {}),
         ...(normalizedPlePath !== undefined ? { plePath: normalizedPlePath } : {}),
+        ...(normalizedMmprojPath !== undefined ? { mmprojPath: normalizedMmprojPath } : {}),
         ...(normalizedOverrideTensor !== undefined ? { overrideTensor: normalizedOverrideTensor } : {}),
         ...(normalizedSpeculativeType !== undefined ? { speculativeType: normalizedSpeculativeType } : {}),
+        ...(normalizedSpecDraftModel !== undefined ? { specDraftModel: normalizedSpecDraftModel } : {}),
         ...(normalizedSpecDraftNMax !== undefined ? { specDraftNMax: normalizedSpecDraftNMax } : {}),
         ...(normalizedSpecDraftNMin !== undefined ? { specDraftNMin: normalizedSpecDraftNMin } : {}),
         ...(normalizedLookupCachePath !== undefined ? { lookupCachePath: normalizedLookupCachePath } : {}),
@@ -417,6 +426,12 @@ export function buildDaemonLoadPayload(
             savedPref?.plePath,
             (savedPref as any)?.ple_path,
         ),
+        mmproj_path: pickNonEmptyString(
+            incomingData.mmprojPath,
+            incomingData.mmproj_path,
+            savedPref?.mmprojPath,
+            (savedPref as any)?.mmproj_path,
+        ),
         override_tensor: pickNonEmptyString(
             incomingData.overrideTensor,
             incomingData.override_tensor,
@@ -428,6 +443,12 @@ export function buildDaemonLoadPayload(
             incomingData.speculative_type,
             savedPref?.speculativeType,
             (savedPref as any)?.speculative_type,
+        ),
+        spec_draft_model: pickNonEmptyString(
+            incomingData.specDraftModel,
+            incomingData.spec_draft_model,
+            savedPref?.specDraftModel,
+            (savedPref as any)?.spec_draft_model,
         ),
         spec_draft_n_max: pickInt(
             incomingData.specDraftNMax,

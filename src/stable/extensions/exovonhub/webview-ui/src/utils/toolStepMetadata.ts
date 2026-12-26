@@ -33,6 +33,12 @@ export interface ToolStepMetaInput {
   iconKind?: ToolIconKind | string;
 }
 
+export interface BatchFileItem {
+  filePath: string;
+  baseName: string;
+  lineInfo?: string;
+}
+
 export interface ResolvedToolStepMeta {
   canonicalToolName: string;
   iconKind: ToolIconKind;
@@ -41,6 +47,7 @@ export interface ResolvedToolStepMeta {
   rawTarget: string;
   lineInfo: string;
   filePath: string;
+  fileItems?: BatchFileItem[];
   parsedPayload: Record<string, unknown>;
   isCommand: boolean;
   commandText: string;
@@ -55,6 +62,12 @@ const TOOL_NAME_MAP: Record<string, string> = {
   updateplan: 'submitPlan',
   updateplane: 'submitPlan',
   modifyplan: 'submitPlan',
+  askuser: 'askUser',
+  askuserquestion: 'askUser',
+  askuserquestions: 'askUser',
+  askquestion: 'askUser',
+  multiplechoice: 'askUser',
+  mcq: 'askUser',
   queryconstitution: 'queryConstitution',
   getconstitution: 'queryConstitution',
   readconstitution: 'queryConstitution',
@@ -69,10 +82,19 @@ const TOOL_NAME_MAP: Record<string, string> = {
   ls: 'listDir',
   viewfile: 'viewFile',
   readfile: 'viewFile',
+  multireadfiles: 'multiReadFiles',
+  readmultiplefiles: 'multiReadFiles',
+  viewfiles: 'multiReadFiles',
+  readfiles: 'multiReadFiles',
   applypatch: 'applyPatch',
   multireplacefilecontent: 'multiReplaceFileContent',
   replacefilecontent: 'multiReplaceFileContent',
-  writetofile: 'multiReplaceFileContent',
+  multireplacefiles: 'multiReplaceFiles',
+  multieditfiles: 'multiReplaceFiles',
+  editmultiplefiles: 'multiReplaceFiles',
+  writetofile: 'createFile',
+  writefilecontent: 'createFile',
+  savefile: 'createFile',
   createfile: 'createFile',
   writefile: 'createFile',
   deletefile: 'deleteFile',
@@ -102,12 +124,58 @@ const TOOL_NAME_MAP: Record<string, string> = {
   readurl: 'fetchWebPage',
   scrapewebpage: 'fetchWebPage',
   openbrowserpreview: 'openBrowserPreview',
+  browsernavigate: 'browserNavigate',
+  browserclick: 'browserClick',
+  browsertype: 'browserType',
+  browserfill: 'browserType',
+  browsermovecursor: 'browserMoveCursor',
+  browserhover: 'browserMoveCursor',
+  browserscroll: 'browserScroll',
+  browserpresskey: 'browserPressKey',
+  browserreadpage: 'browserReadPage',
+  browsersnapshot: 'browserReadPage',
+  browserwait: 'browserWait',
+  browserscreenshot: 'browserScreenshot',
+  takescreenshot: 'browserScreenshot',
+  capturescreenshot: 'browserScreenshot',
+  screenshot: 'browserScreenshot',
+  renderhtml: 'renderHtml',
+  showhtml: 'renderHtml',
+  displayhtml: 'renderHtml',
+  previewhtml: 'renderHtml',
+  createhtml: 'renderHtml',
+  writehtml: 'renderHtml',
+  renderwidget: 'renderHtml',
+  showwidget: 'renderHtml',
+  generativeui: 'renderHtml',
+  renderui: 'renderHtml',
+  showpreview: 'renderHtml',
   highlightbrowserelement: 'highlightBrowserElement',
+  inspectimage: 'inspectImage',
+  viewimage: 'inspectImage',
+  readimage: 'inspectImage',
+  verifyhttpservice: 'verifyHttpService',
+  verifyhttp: 'verifyHttpService',
+  checkhttp: 'verifyHttpService',
+  probeurl: 'verifyHttpService',
+  captureappwindow: 'captureAppWindow',
+  capturescreen: 'captureAppWindow',
+  screenshotwindow: 'captureAppWindow',
   // Terminal
   runcommand: 'runCommand',
   executecommand: 'runCommand',
   sendterminalinput: 'sendTerminalInput',
   checkterminalstatus: 'checkTerminalStatus',
+  killprocess: 'killProcess',
+  stopprocess: 'killProcess',
+  terminateprocess: 'killProcess',
+  settimer: 'setTimer',
+  starttimer: 'setTimer',
+  waittimer: 'setTimer',
+  canceltimer: 'cancelTimer',
+  stoptimer: 'cancelTimer',
+  cleartimer: 'cancelTimer',
+  killtimer: 'cancelTimer',
   // Chat, agent, media, cloud, tools
   getchathistory: 'getChatHistory',
   chathistory: 'getChatHistory',
@@ -224,17 +292,78 @@ function quoteTruncate(val: unknown, maxLen = 35): string {
   return s ? `"${truncate(s, maxLen)}"` : '';
 }
 
+function extractBatchFileItems(args: Record<string, unknown>, output?: string): BatchFileItem[] {
+  const seen = new Map<string, BatchFileItem>();
+  const addItem = (rawPath: unknown, startVal?: unknown, endVal?: unknown) => {
+    const filePath = String(rawPath ?? '').trim();
+    if (!filePath || filePath === '.') return;
+    const s = startVal !== undefined ? Number(startVal) : NaN;
+    const e = endVal !== undefined ? Number(endVal) : NaN;
+    const lineInfo = Number.isFinite(s) && s >= 1
+      ? (Number.isFinite(e) && e >= s ? `${Math.floor(s)}-${Math.floor(e)}` : `line ${Math.floor(s)}`)
+      : undefined;
+    if (!seen.has(filePath)) {
+      seen.set(filePath, { filePath, baseName: getBaseName(filePath) || filePath, lineInfo });
+    }
+  };
+
+  const candidates = [args.files, args.paths, args.edits, args.changes, args.replacements];
+  for (const list of candidates) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (typeof entry === 'string') {
+        addItem(entry);
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const p = rec.relativePath ?? rec.file_path ?? rec.filePath ?? rec.path ?? rec.file;
+        addItem(p, rec.startLine ?? rec.start_line ?? rec.StartLine, rec.endLine ?? rec.end_line ?? rec.EndLine);
+      }
+    }
+  }
+
+  if (seen.size === 0 && output) {
+    const readHeaderRe = /^===\s+(.+?)\s+\(lines\s+(\d+)-(\d+)\s+of\s+\d+\)\s+===/gm;
+    let m: RegExpExecArray | null;
+    while ((m = readHeaderRe.exec(output)) !== null) {
+      addItem(m[1], m[2], m[3]);
+    }
+    const editHeaderRe = /^\[OK\]\s+"?([^"\s:(]+)"?/gm;
+    while ((m = editHeaderRe.exec(output)) !== null) {
+      addItem(m[1]);
+    }
+  }
+  return [...seen.values()];
+}
+
 function buildToolOverrides(
   canonical: string,
   args: Record<string, unknown>,
   rawFilePath: string,
   baseFileName: string,
   lineInfo: string,
-  cmdText: string
+  cmdText: string,
+  output?: string
 ): Partial<ResolvedToolStepMeta> | null {
   switch (canonical) {
     case 'viewFile':
       return { iconKind: 'readFile', actionVerb: 'Read', targetDisplay: baseFileName || rawFilePath || 'file', rawTarget: rawFilePath || baseFileName, lineInfo };
+    case 'multiReadFiles': {
+      const fileItems = extractBatchFileItems(args, output);
+      const targetDisplay = fileItems.length === 1
+        ? fileItems[0].baseName
+        : fileItems.length > 1
+          ? `${fileItems.length} files`
+          : (baseFileName || rawFilePath || 'files');
+      return {
+        iconKind: 'readFile',
+        actionVerb: fileItems.length === 1 ? 'Read' : 'Read Files',
+        targetDisplay,
+        rawTarget: targetDisplay,
+        filePath: fileItems[0]?.filePath || rawFilePath,
+        lineInfo: fileItems.length === 1 ? (fileItems[0].lineInfo || lineInfo) : '',
+        fileItems,
+      };
+    }
     case 'listDir': {
       const rawDir = String(args.relativePath || args.DirectoryPath || args.directory || args.dir || args.path || rawFilePath || '.').trim();
       const dirDisplay = rawDir === '.' || rawDir === './' || rawDir === '' ? 'workspace root' : truncate(rawDir, 40);
@@ -243,6 +372,26 @@ function buildToolOverrides(
     case 'applyPatch':
     case 'multiReplaceFileContent':
       return { iconKind: 'codeEdit', actionVerb: 'Edit', targetDisplay: baseFileName || rawFilePath || 'file', rawTarget: rawFilePath || baseFileName, lineInfo };
+    case 'multiReplaceFiles': {
+      const fileItems = extractBatchFileItems(args, output);
+      const rawEdits = Array.isArray(args.edits) ? args.edits : Array.isArray(args.files) ? args.files : [];
+      const targetDisplay = fileItems.length === 1
+        ? fileItems[0].baseName
+        : fileItems.length > 1
+          ? `${fileItems.length} files`
+          : rawEdits.length > 0
+            ? `${rawEdits.length} edits`
+            : (baseFileName || rawFilePath || 'files');
+      return {
+        iconKind: 'codeEdit',
+        actionVerb: 'Multi-Edit',
+        targetDisplay,
+        rawTarget: targetDisplay,
+        filePath: fileItems[0]?.filePath || rawFilePath,
+        lineInfo: fileItems.length === 1 ? (fileItems[0].lineInfo || lineInfo) : '',
+        fileItems,
+      };
+    }
     case 'createFile':
       return { iconKind: 'codeEdit', actionVerb: 'Create', targetDisplay: baseFileName || rawFilePath || 'file', rawTarget: rawFilePath || baseFileName, lineInfo };
     case 'createDoc': {
@@ -262,6 +411,20 @@ function buildToolOverrides(
     }
     case 'checkTerminalStatus':
       return { iconKind: 'terminal', actionVerb: 'Terminal Status', targetDisplay: truncate(String(args.processId || ''), 35), rawTarget: String(args.processId || '') };
+    case 'killProcess': {
+      const targetId = String(args.processId || args.timerId || args.id || '');
+      return { iconKind: 'terminal', actionVerb: 'Kill Process', targetDisplay: truncate(targetId, 35) || 'process', rawTarget: targetId };
+    }
+    case 'setTimer': {
+      const secs = args.seconds ?? args.durationSeconds ?? args.delay;
+      const lbl = String(args.label || '').trim();
+      const target = secs !== undefined ? `${secs}s${lbl ? ` (${truncate(lbl, 22)})` : ''}` : lbl || 'timer';
+      return { iconKind: 'terminal', actionVerb: 'Timer', targetDisplay: target, rawTarget: target };
+    }
+    case 'cancelTimer': {
+      const tid = String(args.timerId || args.id || args.processId || '');
+      return { iconKind: 'terminal', actionVerb: 'Cancel Timer', targetDisplay: truncate(tid, 35) || 'timer', rawTarget: tid };
+    }
     case 'grepSearch':
     case 'semanticSearch': {
       const q = String(args.query || args.Query || args.concept || args.pattern || '').trim();
@@ -276,13 +439,67 @@ function buildToolOverrides(
       const url = String(args.url || args.targetUrl || args.link || args.query || '');
       return { iconKind: 'fetchPage', actionVerb: 'Fetch', targetDisplay: url ? formatCompactUrl(url) : '', rawTarget: url };
     }
-    case 'openBrowserPreview': {
-      const url = String(args.url || '');
-      return { iconKind: 'fetchPage', actionVerb: 'Preview', targetDisplay: url ? formatCompactUrl(url) : '', rawTarget: url };
+    case 'openBrowserPreview':
+    case 'browserNavigate': {
+      const url = String(args.url || args.targetUrl || '');
+      return { iconKind: 'fetchPage', actionVerb: canonical === 'browserNavigate' ? 'Browse' : 'Preview', targetDisplay: url ? formatCompactUrl(url) : '', rawTarget: url };
+    }
+    case 'browserClick': {
+      const sel = String(args.selector || args.text || (args.x !== undefined ? `${args.x},${args.y}` : ''));
+      return { iconKind: 'fetchPage', actionVerb: 'Click', targetDisplay: truncate(sel, 35) || 'element', rawTarget: sel };
+    }
+    case 'browserType': {
+      const sel = String(args.selector || args.value || args.text || '');
+      return { iconKind: 'fetchPage', actionVerb: 'Type', targetDisplay: truncate(sel, 35) || 'input', rawTarget: sel };
+    }
+    case 'browserMoveCursor': {
+      const sel = String(args.selector || args.text || (args.x !== undefined ? `${args.x},${args.y}` : ''));
+      return { iconKind: 'fetchPage', actionVerb: 'Hover', targetDisplay: truncate(sel, 35) || 'cursor', rawTarget: sel };
+    }
+    case 'browserScroll': {
+      const dir = String(args.direction || args.selector || 'down');
+      return { iconKind: 'fetchPage', actionVerb: 'Scroll', targetDisplay: truncate(dir, 30), rawTarget: dir };
+    }
+    case 'browserPressKey': {
+      const key = String(args.key || 'Enter');
+      return { iconKind: 'fetchPage', actionVerb: 'Key', targetDisplay: truncate(key, 24), rawTarget: key };
+    }
+    case 'browserReadPage':
+      return { iconKind: 'fetchPage', actionVerb: 'Inspect Page', targetDisplay: 'DOM snapshot', rawTarget: 'DOM snapshot' };
+    case 'browserWait': {
+      const w = String(args.selector || (args.ms !== undefined ? `${args.ms}ms` : 'page'));
+      return { iconKind: 'fetchPage', actionVerb: 'Wait', targetDisplay: truncate(w, 30), rawTarget: w };
+    }
+    case 'browserScreenshot': {
+      const delay = args.delaySeconds ?? args.afterSeconds ?? args.waitSeconds;
+      const target = args.selector
+        ? truncate(String(args.selector), 30)
+        : delay
+          ? `in ${delay}s`
+          : 'preview';
+      return { iconKind: 'imageGen', actionVerb: 'Screenshot', targetDisplay: target, rawTarget: target };
+    }
+    case 'renderHtml': {
+      const title = String(args.title || 'Live HTML Preview').trim();
+      return { iconKind: 'fetchPage', actionVerb: 'Render HTML', targetDisplay: truncate(title, 35), rawTarget: title };
     }
     case 'highlightBrowserElement': {
       const selector = String(args.selector || '');
       return { iconKind: 'fetchPage', actionVerb: 'Highlight', targetDisplay: truncate(selector, 35), rawTarget: selector };
+    }
+    case 'inspectImage': {
+      const imgPath = baseFileName || String(args.relativePath || args.path || 'image');
+      return { iconKind: 'imageGen', actionVerb: 'Inspect Image', targetDisplay: truncate(imgPath, 35), rawTarget: imgPath };
+    }
+    case 'verifyHttpService': {
+      const method = String(args.method || 'GET').toUpperCase();
+      const targetUrl = String(args.url || '');
+      const label = targetUrl ? `${method} ${targetUrl}` : method;
+      return { iconKind: 'fetchPage', actionVerb: 'Verify HTTP', targetDisplay: truncate(label, 35), rawTarget: targetUrl };
+    }
+    case 'captureAppWindow': {
+      const win = String(args.windowTitle || 'desktop window');
+      return { iconKind: 'imageGen', actionVerb: 'Capture Window', targetDisplay: truncate(win, 35), rawTarget: win };
     }
     case 'getChatHistory': {
       const numericLimit = Number(args.limit ?? args.n);
@@ -295,6 +512,20 @@ function buildToolOverrides(
     case 'submitPlan': {
       const planTitle = String(args.title || '').trim();
       return { iconKind: 'plan', actionVerb: 'Plan', targetDisplay: planTitle ? truncate(planTitle, 35) : 'Implementation Plan', rawTarget: planTitle || 'Implementation Plan' };
+    }
+    case 'askUser': {
+      const qTitle = String(args.title || '').trim();
+      const firstQ = Array.isArray(args.questions) && args.questions[0]?.question
+        ? String(args.questions[0].question).trim()
+        : '';
+      const label = qTitle || firstQ || 'User preferences';
+      return {
+        iconKind: 'plan',
+        actionVerb: 'Ask User',
+        targetDisplay: truncate(label, 35),
+        rawTarget: label,
+        lineInfo,
+      };
     }
     case 'queryConstitution': {
       const topic = String(args.topic || args.category || '').trim() || 'all';
@@ -364,9 +595,12 @@ function buildToolOverrides(
 export function resolveToolStepMeta(input: ToolStepMetaInput): ResolvedToolStepMeta {
   const args = parseToolPayload(input.content);
   const filePath = String(
-    input.filePath || args.relativePath || args.TargetFile || args.AbsolutePath ||
-    args.SearchPath || args.DirectoryPath || args.filePath || args.outputPath ||
-    args.file || args.path || args.directory || args.dir || ''
+    input.filePath || args.relativePath || args.file_path || args.filePath ||
+    args.filepath || args.TargetFile || args.target_file || args.targetFile ||
+    args.TargetPath || args.target_path || args.targetPath ||
+    args.AbsolutePath || args.absolutePath || args.SearchPath ||
+    args.DirectoryPath || args.outputPath || args.file || args.path ||
+    args.filename || args.fileName || args.file_name || args.directory || args.dir || ''
   );
   const baseFileName = getBaseName(filePath);
   const lineInfo = extractLineInfo(args, input.output, input.lineInfo);
@@ -401,7 +635,7 @@ export function resolveToolStepMeta(input: ToolStepMetaInput): ResolvedToolStepM
     return { ...base, iconKind, actionVerb: input.actionVerb || 'Log', targetDisplay: input.targetDisplay || '', filePath: '', isCommand: false, commandText: '' };
   }
 
-  const matched = buildToolOverrides(canonical, args, filePath, baseFileName, lineInfo, cmdText);
+  const matched = buildToolOverrides(canonical, args, filePath, baseFileName, lineInfo, cmdText, input.output);
   if (matched) {
     return {
       ...base,

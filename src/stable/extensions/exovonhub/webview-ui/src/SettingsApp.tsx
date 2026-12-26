@@ -7,6 +7,13 @@ import { LocalModelsView } from './components/settings/LocalModelsView';
 import { ApiKeysView } from './components/settings/ApiKeysView';
 import { DownloadsPopover } from './components/settings/DownloadsPopover';
 import { AgentSkillsSection } from './components/settings/AgentSkillsSection';
+import { NotificationsSettingsView } from './components/settings/NotificationsSettingsView';
+import { AppearanceSettingsView } from './components/settings/AppearanceSettingsView';
+import {
+  applyAstrolabeUiPreferences,
+  type AstrolabeNotificationPreferences,
+  type AstrolabeUiPreferences,
+} from './utils/uiPreferences';
 import type { AgentsMdSummary, SkillSummary } from './utils/slashCommandMatch';
 import { type ModelPreferencesMap } from './components/settings/modelPreferencesClient';
 import { DiscoverModelDetailsPane } from './components/settings/DiscoverModelDetailsPane';
@@ -20,6 +27,7 @@ import {
   buildHfModelsUrl,
   extractQuantOptions,
   pickPreferredQuantIndex,
+  pickCompanionMmprojSibling,
   getModelModalityInfo
 } from './components/settings/discoverHelpers';
 
@@ -332,7 +340,7 @@ export interface UnifiedImagePack {
     repoId?: string;
     pipelineTag?: string;
     modalityHint?: 'llm' | 'image' | 'video' | 'music' | 'component';
-    componentRole?: 'vae' | 'encoders' | 'mmproj' | 'loras' | null;
+    componentRole?: 'vae' | 'encoders' | 'mmproj' | 'loras' | 'draft' | null;
   }>;
 }
 
@@ -352,11 +360,12 @@ const inferHubDownloadMeta = (
   pipeline_tag?: string;
   tags?: string[];
   modality_hint?: 'llm' | 'image' | 'video' | 'music' | 'component';
-  component_role?: 'vae' | 'encoders' | 'mmproj' | 'loras' | null;
+  component_role?: 'vae' | 'encoders' | 'mmproj' | 'loras' | 'draft' | null;
 } => {
   const lower = filename.toLowerCase();
-  let component_role: 'vae' | 'encoders' | 'mmproj' | 'loras' | null = null;
-  if (lower.includes('mmproj')) component_role = 'mmproj';
+  let component_role: 'vae' | 'encoders' | 'mmproj' | 'loras' | 'draft' | null = null;
+  if (lower.includes('dflash') || lower.includes('eagle3')) component_role = 'draft';
+  else if (lower.includes('mmproj')) component_role = 'mmproj';
   else if (lower.includes('lora')) component_role = 'loras';
   else if (lower.includes('vae') || lower === 'ae.safetensors' || lower.startsWith('ae.') || lower.endsWith('.ae.safetensors')) component_role = 'vae';
   else if (lower.includes('clip') || lower.includes('t5') || lower.includes('umt5') || lower.includes('text_encoder')) component_role = 'encoders';
@@ -1006,6 +1015,21 @@ export default function SettingsApp() {
 
   const [localSystemPrompt, setLocalSystemPrompt] = useState<string>('');
   const [isPromptSaved, setIsPromptSaved] = useState<boolean>(false);
+  const [autonomousMode, setAutonomousMode] = useState<boolean>(false);
+  const [enableSubAgents, setEnableSubAgents] = useState<boolean>(true);
+  const [maxSubAgents, setMaxSubAgents] = useState<number>(2);
+  const [systemConstitution, setSystemConstitution] = useState<string>('');
+  const [isConstitutionSaved, setIsConstitutionSaved] = useState<boolean>(false);
+  const [notificationPrefs, setNotificationPrefs] = useState<AstrolabeNotificationPreferences>({
+    taskCompletionSounds: true,
+    desktopNotifications: false,
+    verboseThinkingLogs: true,
+  });
+  const [appearancePrefs, setAppearancePrefs] = useState<AstrolabeUiPreferences>({
+    chatTheme: 'glass',
+    codeBlockFontSize: 13,
+    microAnimations: true,
+  });
   const [discoveredSkills, setDiscoveredSkills] = useState<SkillSummary[]>([]);
   const [agentsMdDocs, setAgentsMdDocs] = useState<AgentsMdSummary[]>([]);
 
@@ -1020,6 +1044,39 @@ export default function SettingsApp() {
         if (event.data.localModelsDirectory) setLocalModelsDir(event.data.localModelsDirectory);
         if (event.data.inlineGhostModel !== undefined) setInlineGhostModel(event.data.inlineGhostModel);
         if (event.data.enableGhostText !== undefined) setEnableGhostText(event.data.enableGhostText);
+        if (typeof event.data.autonomousMode === 'boolean') setAutonomousMode(event.data.autonomousMode);
+        if (typeof event.data.enableSubAgents === 'boolean') setEnableSubAgents(event.data.enableSubAgents);
+        if (typeof event.data.maxSubAgents === 'number') setMaxSubAgents(event.data.maxSubAgents);
+        if (typeof event.data.systemConstitution === 'string') {
+          setSystemConstitution(event.data.systemConstitution);
+          setIsConstitutionSaved(false);
+        }
+        if (
+          typeof event.data.taskCompletionSounds === 'boolean' ||
+          typeof event.data.desktopNotifications === 'boolean' ||
+          typeof event.data.verboseThinkingLogs === 'boolean'
+        ) {
+          setNotificationPrefs(prev => ({
+            taskCompletionSounds: typeof event.data.taskCompletionSounds === 'boolean' ? event.data.taskCompletionSounds : prev.taskCompletionSounds,
+            desktopNotifications: typeof event.data.desktopNotifications === 'boolean' ? event.data.desktopNotifications : prev.desktopNotifications,
+            verboseThinkingLogs: typeof event.data.verboseThinkingLogs === 'boolean' ? event.data.verboseThinkingLogs : prev.verboseThinkingLogs,
+          }));
+        }
+        if (
+          event.data.chatTheme ||
+          typeof event.data.codeBlockFontSize === 'number' ||
+          typeof event.data.microAnimations === 'boolean'
+        ) {
+          setAppearancePrefs(prev => {
+            const next: AstrolabeUiPreferences = {
+              chatTheme: event.data.chatTheme || prev.chatTheme,
+              codeBlockFontSize: typeof event.data.codeBlockFontSize === 'number' ? event.data.codeBlockFontSize : prev.codeBlockFontSize,
+              microAnimations: typeof event.data.microAnimations === 'boolean' ? event.data.microAnimations : prev.microAnimations,
+            };
+            applyAstrolabeUiPreferences(next);
+            return next;
+          });
+        }
         if (event.data.localModelSystemPrompt !== undefined) {
           setLocalSystemPrompt(event.data.localModelSystemPrompt);
           setIsPromptSaved(false);
@@ -1056,6 +1113,30 @@ export default function SettingsApp() {
         setInlineGhostModel(event.data.model);
       } else if (event.data.type === 'ghostTextToggled') {
         setEnableGhostText(event.data.enabled);
+      } else if (event.data.type === 'autonomousModeUpdated') {
+        setAutonomousMode(Boolean(event.data.value));
+      } else if (event.data.type === 'subAgentSettingsUpdated') {
+        if (typeof event.data.enableSubAgents === 'boolean') setEnableSubAgents(event.data.enableSubAgents);
+        if (typeof event.data.maxSubAgents === 'number') setMaxSubAgents(event.data.maxSubAgents);
+      } else if (event.data.type === 'systemConstitutionUpdated') {
+        if (typeof event.data.text === 'string') setSystemConstitution(event.data.text);
+        setIsConstitutionSaved(true);
+      } else if (event.data.type === 'notificationSettingsUpdated') {
+        setNotificationPrefs(prev => ({
+          taskCompletionSounds: typeof event.data.taskCompletionSounds === 'boolean' ? event.data.taskCompletionSounds : prev.taskCompletionSounds,
+          desktopNotifications: typeof event.data.desktopNotifications === 'boolean' ? event.data.desktopNotifications : prev.desktopNotifications,
+          verboseThinkingLogs: typeof event.data.verboseThinkingLogs === 'boolean' ? event.data.verboseThinkingLogs : prev.verboseThinkingLogs,
+        }));
+      } else if (event.data.type === 'appearanceSettingsUpdated') {
+        setAppearancePrefs(prev => {
+          const next: AstrolabeUiPreferences = {
+            chatTheme: event.data.chatTheme || prev.chatTheme,
+            codeBlockFontSize: typeof event.data.codeBlockFontSize === 'number' ? event.data.codeBlockFontSize : prev.codeBlockFontSize,
+            microAnimations: typeof event.data.microAnimations === 'boolean' ? event.data.microAnimations : prev.microAnimations,
+          };
+          applyAstrolabeUiPreferences(next);
+          return next;
+        });
       } else if (event.data.type === 'modelLoadProgress') {
         // Handled in local subviews
       } else if (event.data.type === 'modelLoaded') {
@@ -1160,10 +1241,10 @@ export default function SettingsApp() {
     };
 
     return (
-      <div className="w-screen h-screen flex overflow-hidden font-sans select-none bg-[#141416] text-zinc-100">
-        <div className="w-full h-full bg-[#1a1a1c] flex overflow-hidden relative text-zinc-100">
+      <div className="w-screen h-screen flex overflow-hidden font-sans select-none bg-[#1a1a1c] text-zinc-100">
+        <div className="w-full h-full bg-[#1e1e20] flex overflow-hidden relative text-zinc-100">
           {/* Left Navigation Sidebar */}
-        <div className="w-56 sm:w-64 bg-[#141416] border-r border-white/10 flex flex-col justify-between shrink-0 overflow-y-auto">
+        <div className="w-56 sm:w-64 bg-[#19191b] border-r border-white/[0.06] flex flex-col justify-between shrink-0 overflow-y-auto astrolabe-card-scroll">
           {/* Top Navigation Items */}
           <div className="p-4 space-y-4">
             <div className="window-drag h-6 flex items-center justify-between gap-2 cursor-move">
@@ -1252,7 +1333,7 @@ export default function SettingsApp() {
                         }
                       }
                     }}
-                    className="w-full bg-zinc-950/80 border border-white/10 rounded-xl pl-8 pr-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-all font-sans"
+                    className="w-full bg-white/[0.04] border border-white/[0.08] rounded-md pl-8 pr-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-white/25 transition-colors font-sans"
                   />
                 </div>
                 <button
@@ -1315,7 +1396,7 @@ export default function SettingsApp() {
             </div>
 
             {/* Bottom: User Profile Card */}
-            <div className="p-3 border-t border-white/10 bg-[#0f0f12]">
+            <div className="p-3 border-t border-white/[0.06] bg-[#19191b]">
               <div 
                 onClick={() => setActiveTab('Account')}
                 className="flex items-center gap-3 p-1.5 rounded-xl hover:bg-white/5 cursor-pointer transition-colors"
@@ -1336,11 +1417,11 @@ export default function SettingsApp() {
           </div>
 
           {/* Right Main Content Panel */}
-          <div className="flex-1 flex flex-col min-w-0 bg-[#1a1a1c] overflow-hidden relative">
+          <div className="flex-1 flex flex-col min-w-0 bg-[#1e1e20] overflow-hidden relative">
             {/* Header Bar (reclaimed on Models page; utility controls live in sidebar header) */}
             {activeTab !== 'Models' && (
               <div 
-                className="window-drag px-6 py-4 border-b border-white/5 flex items-center justify-between shrink-0 bg-[#1a1a1c] cursor-move select-none"
+                className="window-drag px-6 md:px-8 py-4 border-b border-white/[0.06] flex items-center justify-between shrink-0 bg-[#1e1e20] cursor-move select-none"
                 onDoubleClick={() => {
                   vscodeApi?.postMessage({ command: 'toggleMaximizeSettings' });
                 }}
@@ -1448,7 +1529,7 @@ export default function SettingsApp() {
                             setSidebarModelSearch(val);
                             fetchLiveModels(hubSortMode, val, selectedModality);
                           }}
-                          className="w-full bg-zinc-950/80 border border-white/10 rounded-xl pl-9 pr-8 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-all font-sans"
+                          className="w-full bg-white/[0.04] border border-white/10 rounded-xl pl-9 pr-8 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-all font-sans"
                         />
                         {hubSearchQuery && (
                           <button 
@@ -1469,7 +1550,7 @@ export default function SettingsApp() {
                       </div>
 
                       {/* Modality Filter Pills */}
-                      <div className="grid grid-cols-6 gap-1 bg-zinc-950/70 p-1 rounded-xl border border-white/5 text-[11px] font-mono">
+                      <div className="grid grid-cols-6 gap-1 bg-white/[0.04] p-1 rounded-xl border border-white/5 text-[11px] font-mono">
                         {[
                           { id: 'all', label: 'All' },
                           { id: 'llm', label: 'LLM' },
@@ -1498,7 +1579,7 @@ export default function SettingsApp() {
                       </div>
 
                       {/* Filter / Sort Mode */}
-                      <div className="flex items-center gap-1 bg-zinc-950/50 p-1 rounded-xl border border-white/5 text-xs font-mono">
+                      <div className="flex items-center gap-1 bg-white/[0.03] p-1 rounded-xl border border-white/5 text-xs font-mono">
                         {[
                           { id: 'trendingScore', label: 'Trending' },
                           { id: 'lastModified', label: 'Recent' },
@@ -1711,9 +1792,48 @@ export default function SettingsApp() {
                             filename: quant.filename,
                             ...dlMeta
                           });
+                          const companionMmproj = details?.id
+                            ? pickCompanionMmprojSibling(details.id, quant.filename, details.siblings)
+                            : null;
+                          if (companionMmproj) {
+                            const mmAlreadyPresent = localModels.some((m) =>
+                              m.id.toLowerCase().endsWith(companionMmproj.filename.toLowerCase()) ||
+                              m.id.toLowerCase().endsWith(companionMmproj.rawFilename.toLowerCase())
+                            );
+                            const mmAlreadyQueued = activeDownloads.some((d) =>
+                              d.model_name.toLowerCase() === companionMmproj.filename.toLowerCase()
+                            );
+                            if (!mmAlreadyPresent && !mmAlreadyQueued) {
+                              setActiveDownloads((prev) => [
+                                ...prev.filter((d) => d.model_name !== companionMmproj.filename),
+                                {
+                                  model_name: companionMmproj.filename,
+                                  downloaded_bytes: 0,
+                                  total_bytes: companionMmproj.sizeBytes > 0 ? companionMmproj.sizeBytes : 850 * 1024 * 1024,
+                                  percent: 0,
+                                  speed_bytes_per_sec: 0,
+                                  speed_display: 'Connecting...',
+                                  status: 'starting',
+                                  url: companionMmproj.directUrl
+                                }
+                              ]);
+                              vscodeApi?.postMessage({
+                                command: 'downloadLocalModel',
+                                url: companionMmproj.directUrl,
+                                filename: companionMmproj.filename,
+                                repo_id: details?.id,
+                                pipeline_tag: details?.pipeline_tag,
+                                tags: details?.tags,
+                                modality_hint: 'component',
+                                component_role: 'mmproj'
+                              });
+                            }
+                          }
                           vscodeApi?.postMessage({
                             command: 'showNotification',
-                            message: `Started accelerated download for ${quant.filename}`
+                            message: companionMmproj
+                              ? `Started download for ${quant.filename} + Vision Projector (${companionMmproj.filename})`
+                              : `Started accelerated download for ${quant.filename}`
                           });
                           setIsDownloadsTrayOpen(true);
                         }}
@@ -1767,7 +1887,7 @@ export default function SettingsApp() {
                                 </div>
 
                                 {/* Files bundled list */}
-                                <div className="bg-zinc-950/80 rounded-xl p-3 border border-white/5 space-y-2">
+                                <div className="bg-white/[0.04] rounded-xl p-3 border border-white/5 space-y-2">
                                   <span className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider block font-mono">
                                     Included Components ({pack.files.length} Files):
                                   </span>
@@ -1864,52 +1984,53 @@ export default function SettingsApp() {
                   </div>
                 </div>
               ) : (
-              <div className={`flex-1 overflow-y-auto w-full min-w-0 ${activeTab === 'Models' ? 'p-3' : 'p-6 md:p-8'}`}>
+              <div className={`flex-1 overflow-y-auto astrolabe-card-scroll w-full min-w-0 ${activeTab === 'Models' ? 'p-3' : 'p-6 md:p-8'}`}>
 
         {activeTab === 'Account' && (
-          <div className="space-y-10 animate-in fade-in duration-300">
-            <div>
-              <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-widest mb-4">Profile</h3>
-              <div className="glass-panel-dark rounded-2xl p-6">
-                <div className="flex items-center justify-between">
+          <div className="max-w-3xl space-y-6 animate-in fade-in duration-200">
+            <section className="space-y-4">
+              <h3 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider pb-2 border-b border-white/[0.07]">Profile</h3>
+              <div className="py-2">
+                <div className="flex items-center justify-between gap-4">
                   <div className="flex items-center gap-5">
                     {isLoggedIn && profilePic ? (
-                      <img src={profilePic} alt="Profile" className="w-16 h-16 rounded-full border-2 border-white/10 object-cover shadow-lg" />
+                      <img src={profilePic} alt="Profile" className="w-14 h-14 rounded-full border border-white/10 object-cover" />
                     ) : (
-                      <div className="w-16 h-16 rounded-full bg-zinc-800 flex items-center justify-center border-2 border-white/5 shadow-lg">
-                        <svg className="w-7 h-7 text-zinc-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
+                      <div className="w-14 h-14 rounded-full bg-white/[0.06] flex items-center justify-center border border-white/[0.08]">
+                        <svg className="w-6 h-6 text-zinc-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" /></svg>
                       </div>
                     )}
                     <div>
                       <div className="flex flex-col">
-                        <h4 className="text-lg font-semibold text-white tracking-wide">{isLoggedIn ? displayName : 'Astrolabe User'}</h4>
+                        <h4 className="text-base font-semibold text-zinc-100">{isLoggedIn ? displayName : 'Astrolabe User'}</h4>
                         {isLoggedIn && email && displayName !== email && (
-                          <span className="text-[10px] text-zinc-500 font-mono tracking-wider">{email}</span>
+                          <span className="text-[11px] text-zinc-500 font-mono">{email}</span>
                         )}
                       </div>
-                      <div className="flex items-center gap-3 mt-2">
-                        <div className="flex items-center gap-1.5 bg-black/40 px-2 py-1 rounded-md border border-white/5">
-                          <span className={`w-1.5 h-1.5 rounded-full ${isLoggedIn ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-600'}`}></span>
-                          <span className="text-[10px] text-zinc-400 font-medium uppercase tracking-wider">{isLoggedIn ? 'Online' : 'Offline'}</span>
+                      <div className="flex items-center gap-2.5 mt-1.5">
+                        <div className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
+                          <span className={`w-1.5 h-1.5 rounded-full ${isLoggedIn ? 'bg-emerald-400' : 'bg-zinc-600'}`}></span>
+                          <span>{isLoggedIn ? 'Online' : 'Offline'}</span>
                         </div>
                         {isLoggedIn && membershipType && (
-                          <div className="flex items-center gap-2">
-                            <span className="px-2.5 py-1 rounded-md bg-sky-500/10 border border-sky-500/20 text-[10px] font-bold text-sky-400 uppercase tracking-widest">
+                          <>
+                            <span className="text-zinc-600">·</span>
+                            <span className="text-[11px] font-mono text-sky-400">
                               {membershipType.replace(' + Hosting', '')} Plan
                             </span>
-                            <span className={`px-2.5 py-1 rounded-md border text-[10px] font-bold uppercase tracking-widest ${membershipType.toLowerCase().includes('hosting') ? 'bg-blue-500/10 border-blue-500/20 text-blue-400' : 'bg-zinc-800/50 border-zinc-700/50 text-zinc-500'}`}>
-                              {membershipType.toLowerCase().includes('hosting') ? 'Hosting Enabled' : 'No Hosting'}
+                            <span className="text-[11px] font-mono text-zinc-500">
+                              {membershipType.toLowerCase().includes('hosting') ? 'Hosting enabled' : 'No hosting'}
                             </span>
-                          </div>
+                          </>
                         )}
                       </div>
                     </div>
                   </div>
-                  <div className="flex gap-3">
+                  <div className="flex gap-2.5">
                     {isLoggedIn ? (
                       <button
                         onClick={() => vscodeApi?.postMessage({ command: 'logout' })}
-                        className="bg-red-500/10 text-red-400 border border-red-500/20 px-4 py-2 rounded-lg text-sm font-medium hover:bg-red-500/20 transition-all active:scale-95"
+                        className="bg-red-500/10 text-red-400 px-3.5 py-1.5 rounded-md text-xs font-medium hover:bg-red-500/20 transition-colors cursor-pointer"
                       >
                         Sign Out
                       </button>
@@ -1917,13 +2038,13 @@ export default function SettingsApp() {
                       <>
                         <button
                           onClick={() => vscodeApi?.postMessage({ command: 'pasteAuthToken' })}
-                          className="bg-zinc-800 text-zinc-300 border border-zinc-700 px-4 py-2 rounded-lg text-sm font-medium hover:bg-zinc-700 transition-colors"
+                          className="bg-white/[0.06] text-zinc-200 px-3.5 py-1.5 rounded-md text-xs font-medium hover:bg-white/[0.10] transition-colors cursor-pointer"
                         >
                           Paste Token
                         </button>
                         <button
                           onClick={() => vscodeApi?.postMessage({ command: 'login' })}
-                          className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-emerald-500 transition-all active:scale-95 shadow-lg shadow-emerald-900/20"
+                          className="bg-emerald-500/90 text-zinc-950 px-3.5 py-1.5 rounded-md text-xs font-semibold hover:bg-emerald-400 transition-colors cursor-pointer"
                         >
                           Sign In via Web
                         </button>
@@ -1932,14 +2053,14 @@ export default function SettingsApp() {
                   </div>
                 </div>
               </div>
-            </div>
+            </section>
           </div>
         )}
 
 
 
         {activeTab === 'Agent' && (
-          <div className="space-y-6">
+          <div className="max-w-4xl space-y-10 animate-in fade-in duration-200">
             <AgentSkillsSection
               skills={discoveredSkills}
               agentsMdDocs={agentsMdDocs}
@@ -1948,32 +2069,23 @@ export default function SettingsApp() {
               onOpenFile={(filePath) => vscodeApi?.postMessage({ command: 'openFile', path: filePath, edit: true })}
             />
             {/* 1. Local Agent System Instruction Editor */}
-            <div className="glass-panel-dark rounded-2xl p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div className="flex items-center gap-2">
-                  <svg className="w-5 h-5 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" /></svg>
-                  <div>
-                    <h3 className="text-sm font-bold text-white tracking-wide uppercase">Local Model System Instruction</h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">Model-aware agent instructions for local SLMs & LLMs (Qwen 2.5 Coder, Llama 3, DeepSeek, Gemma).</p>
-                  </div>
+            <section className="space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-3 border-b border-white/[0.07]">
+                <div>
+                  <h3 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">Local Model System Instruction</h3>
+                  <p className="text-xs text-zinc-500 mt-1">Model-aware instructions for local SLMs &amp; LLMs. Keep compact (~500–600 tokens) to preserve KV context.</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className={`px-2.5 py-1 rounded-full text-xs font-mono font-medium border ${
-                    Math.round(localSystemPrompt.length / 3.8) <= 650 
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' 
-                      : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                  }`}>
-                    ~{Math.round(localSystemPrompt.length / 3.8)} tokens {Math.round(localSystemPrompt.length / 3.8) <= 650 ? '(Calibrated 500-600)' : '(High)'}
-                  </span>
-                </div>
+                <span className={`text-[11px] font-mono shrink-0 ${
+                  Math.round(localSystemPrompt.length / 3.8) <= 650 
+                    ? 'text-emerald-400/90' 
+                    : 'text-amber-400/90'
+                }`}>
+                  ~{Math.round(localSystemPrompt.length / 3.8)} tokens {Math.round(localSystemPrompt.length / 3.8) <= 650 ? '· calibrated' : '· high'}
+                </span>
               </div>
 
-              <p className="text-xs text-zinc-500 mb-3">
-                A compact, structured prompt (~500-600 tokens) preserves 90%+ of your local model's KV context for code, enforces deterministic tool calling, and eliminates hallucinations.
-              </p>
-
               <textarea 
-                className="w-full h-80 bg-zinc-950 border border-white/10 rounded-xl p-4 text-xs font-mono text-zinc-200 focus:border-sky-500 focus:ring-1 focus:ring-sky-500 outline-none transition-all resize-y leading-relaxed"
+                className="w-full h-72 bg-white/[0.03] border border-white/[0.08] rounded-md p-3.5 text-xs font-mono text-zinc-200 focus:border-sky-500/60 outline-none transition-colors resize-y leading-relaxed astrolabe-card-scroll"
                 value={localSystemPrompt}
                 onChange={e => {
                   setLocalSystemPrompt(e.target.value);
@@ -1982,23 +2094,23 @@ export default function SettingsApp() {
                 placeholder="Enter local model system instructions..."
               ></textarea>
 
-              <div className="mt-4 flex items-center justify-between">
-                <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <div className="flex items-center justify-between pt-1">
+                <div className="text-xs text-zinc-400">
                   {isPromptSaved && (
                     <span className="text-emerald-400 flex items-center gap-1">
                       <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-                      Instruction saved successfully
+                      Saved
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
                   <button 
                     onClick={() => {
                       if (vscodeApi) {
                         vscodeApi.postMessage({ command: 'resetLocalModelSystemPrompt' });
                       }
                     }}
-                    className="px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 hover:text-white rounded-xl text-xs font-semibold border border-white/5 transition-all"
+                    className="px-3 py-1.5 text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] rounded-md text-xs font-medium transition-colors cursor-pointer"
                   >
                     Reset to Default
                   </button>
@@ -2009,147 +2121,164 @@ export default function SettingsApp() {
                         setIsPromptSaved(true);
                       }
                     }}
-                    className="px-5 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-sky-600/30 transition-all flex items-center gap-1.5"
+                    className="px-3.5 py-1.5 bg-sky-500/90 hover:bg-sky-400 text-zinc-950 rounded-md text-xs font-semibold transition-colors cursor-pointer"
                   >
-                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7H5a2 2 0 00-2 2v9a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-3m-1 4l-3 3m0 0l-3-3m3 3V4" /></svg>
                     Save Instruction
                   </button>
                 </div>
               </div>
-            </div>
+            </section>
 
             {/* 2. Agent Behaviors & Autonomous Mode */}
-            <div className="glass-panel-dark rounded-2xl p-6">
-              <h3 className="text-sm font-bold text-white tracking-widest uppercase mb-6 flex items-center gap-2">
-                <svg className="w-4 h-4 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" /></svg>
+            <section className="space-y-2">
+              <h3 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider pb-2 border-b border-white/[0.07]">
                 Agent Behaviors
               </h3>
               
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
+              <div className="divide-y divide-white/[0.06]">
+                <div className="py-4 flex items-center justify-between gap-6">
                   <div>
-                    <h4 className="text-sm font-bold text-zinc-300">Autonomous Execution Mode</h4>
-                    <p className="text-xs text-zinc-500 mt-1">Allow agent to run safe terminal commands without asking.</p>
+                    <h4 className="text-sm font-medium text-zinc-100">Safe Auto Command Execution</h4>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Run non-sensitive dev, read, search, and build commands without asking permission. Destructive commands remain blocked.
+                    </p>
                   </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" className="sr-only peer" />
-                    <div className="w-11 h-6 bg-zinc-800 rounded-full peer peer-checked:after:translate-x-full after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-sky-500"></div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      aria-label="Safe Auto Command Execution"
+                      checked={autonomousMode}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAutonomousMode(next);
+                        vscodeApi?.postMessage({ command: 'updateAutonomousMode', value: next });
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-white/[0.10] border border-white/[0.08] rounded-full peer peer-checked:bg-emerald-500/80 peer-checked:border-emerald-400/50 transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-200 after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-4 peer-checked:after:bg-white"></div>
                   </label>
                 </div>
 
-                <div className="border-t border-white/5 pt-6">
-                  <h4 className="text-sm font-bold text-zinc-300 mb-2">System Constitution</h4>
-                  <p className="text-xs text-zinc-500 mb-4">Provide global custom instructions the agent must strictly follow across all workspaces.</p>
+                <div className="py-4 space-y-3.5">
+                  <div className="flex items-center justify-between gap-6">
+                    <div>
+                      <h4 className="text-sm font-medium text-zinc-100">Allow Sub-Agents</h4>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Spawn isolated sub-agents for bounded subtasks. Turn off on low-RAM PCs to avoid extra overhead.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        aria-label="Allow Sub-Agents"
+                        checked={enableSubAgents}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setEnableSubAgents(next);
+                          vscodeApi?.postMessage({ command: 'updateSubAgentSettings', enabled: next });
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-9 h-5 bg-white/[0.10] border border-white/[0.08] rounded-full peer peer-checked:bg-sky-500/80 peer-checked:border-sky-400/50 transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-zinc-200 after:rounded-full after:h-4 after:w-4 after:transition-transform peer-checked:after:translate-x-4 peer-checked:after:bg-white"></div>
+                    </label>
+                  </div>
+
+                  {enableSubAgents && (
+                    <div className="flex items-center justify-between gap-4 pl-3 border-l border-white/[0.10]">
+                      <div>
+                        <h4 className="text-xs font-medium text-zinc-300">Max Allowed Sub-Agents per Session</h4>
+                        <p className="text-[11px] text-zinc-500 mt-0.5">
+                          Cap spawned sub-agents per run (set 1–2 for lighter hardware).
+                        </p>
+                      </div>
+                      <select
+                        aria-label="Max Allowed Sub-Agents per Session"
+                        value={maxSubAgents}
+                        onChange={(e) => {
+                          const clamped = Math.max(0, Math.min(8, Number(e.target.value) || 0));
+                          setMaxSubAgents(clamped);
+                          vscodeApi?.postMessage({ command: 'updateSubAgentSettings', maxSubAgents: clamped });
+                        }}
+                        className="bg-white/[0.05] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs text-zinc-200 outline-none focus:border-sky-500/60"
+                      >
+                        {[0, 1, 2, 3, 4, 6, 8].map((n) => (
+                          <option key={n} value={n} className="bg-[#232327]">{n === 0 ? '0 (Disabled)' : `${n} sub-agent${n === 1 ? '' : 's'}`}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                <div className="py-4 space-y-2.5">
+                  <div>
+                    <h4 className="text-sm font-medium text-zinc-100">System Constitution</h4>
+                    <p className="text-xs text-zinc-400 mt-0.5">Global custom rules injected into every agent run across all workspaces.</p>
+                  </div>
                   <textarea 
-                    className="w-full h-32 bg-zinc-950 border border-white/10 rounded-xl p-4 text-sm text-zinc-300 focus:border-sky-500 focus:ring-1 focus:ring-sky-500 outline-none transition-all resize-none font-mono text-xs"
-                    placeholder="e.g. Always use functional React components. Never use Tailwind unless requested..."
+                    className="w-full h-28 bg-white/[0.03] border border-white/[0.08] rounded-md p-3 text-xs font-mono text-zinc-200 focus:border-sky-500/60 outline-none transition-colors resize-y astrolabe-card-scroll"
+                    value={systemConstitution}
+                    onChange={(e) => {
+                      setSystemConstitution(e.target.value);
+                      setIsConstitutionSaved(false);
+                    }}
+                    placeholder="e.g. Always keep newly created files under 300 lines. Run tests before claiming done."
                   ></textarea>
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs text-emerald-400">
+                      {isConstitutionSaved ? 'Saved' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        vscodeApi?.postMessage({ command: 'updateSystemConstitution', text: systemConstitution });
+                        setIsConstitutionSaved(true);
+                      }}
+                      className="px-3.5 py-1.5 bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 rounded-md text-xs font-medium transition-colors cursor-pointer"
+                    >
+                      Save Constitution
+                    </button>
+                  </div>
                 </div>
               </div>
-            </div>
+            </section>
           </div>
         )}
 
         {activeTab === 'Notifications' && (
-          <div className="space-y-6">
-            <div className="glass-panel-dark rounded-2xl p-6">
-              <h3 className="text-sm font-bold text-white tracking-widest uppercase mb-6 flex items-center gap-2">
-                <svg className="w-4 h-4 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9" /></svg>
-                Alerts & Logging
-              </h3>
-              
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-bold text-zinc-300">Task Completion Sounds</h4>
-                    <p className="text-xs text-zinc-500 mt-1">Play a subtle chime when the agent finishes executing a plan.</p>
-                  </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" defaultChecked className="sr-only peer" />
-                    <div className="w-11 h-6 bg-zinc-800 rounded-full peer peer-checked:after:translate-x-full after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                  </label>
-                </div>
-
-                <div className="border-t border-white/5 pt-6 flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-bold text-zinc-300">Desktop Push Notifications</h4>
-                    <p className="text-xs text-zinc-500 mt-1">Receive OS-level notifications for critical agent errors or success.</p>
-                  </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" className="sr-only peer" />
-                    <div className="w-11 h-6 bg-zinc-800 rounded-full peer peer-checked:after:translate-x-full after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                  </label>
-                </div>
-
-                <div className="border-t border-white/5 pt-6 flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-bold text-zinc-300">Verbose Thinking Loops</h4>
-                    <p className="text-xs text-zinc-500 mt-1">Show full background reasoning logs in the chat interface.</p>
-                  </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" defaultChecked className="sr-only peer" />
-                    <div className="w-11 h-6 bg-zinc-800 rounded-full peer peer-checked:after:translate-x-full after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
+          <NotificationsSettingsView
+            prefs={notificationPrefs}
+            onChange={(patch) => {
+              setNotificationPrefs(prev => ({ ...prev, ...patch }));
+              vscodeApi?.postMessage({ command: 'updateNotificationSettings', ...patch });
+            }}
+          />
         )}
 
         {activeTab === 'Customizations' && (
-          <div className="space-y-6">
-            <div className="glass-panel-dark rounded-2xl p-6">
-              <h3 className="text-sm font-bold text-white tracking-widest uppercase mb-6 flex items-center gap-2">
-                <svg className="w-4 h-4 text-pink-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" /></svg>
-                Appearance
-              </h3>
-              
-              <div className="space-y-6">
-                <div>
-                  <h4 className="text-sm font-bold text-zinc-300 mb-2">Chat UI Theme</h4>
-                  <select className="w-full bg-zinc-950 border border-white/10 rounded-xl p-3 text-sm text-zinc-300 focus:border-pink-500 focus:ring-1 focus:ring-pink-500 outline-none appearance-none cursor-pointer">
-                    <option>Astrolabe Glass (Default)</option>
-                    <option>Midnight Obsidian</option>
-                    <option>VSCodium Native</option>
-                  </select>
-                </div>
-
-                <div className="border-t border-white/5 pt-6">
-                  <h4 className="text-sm font-bold text-zinc-300 mb-2">Code Block Font Size</h4>
-                  <div className="flex items-center gap-4">
-                    <span className="text-xs text-zinc-500">Small</span>
-                    <input type="range" min="10" max="18" defaultValue="13" className="w-full h-1 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-pink-500" />
-                    <span className="text-xs text-zinc-500">Large</span>
-                  </div>
-                </div>
-
-                <div className="border-t border-white/5 pt-6 flex items-center justify-between">
-                  <div>
-                    <h4 className="text-sm font-bold text-zinc-300">Glassmorphic Micro-Animations</h4>
-                    <p className="text-xs text-zinc-500 mt-1">Disable to save GPU resources on low-end machines.</p>
-                  </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input type="checkbox" defaultChecked className="sr-only peer" />
-                    <div className="w-11 h-6 bg-zinc-800 rounded-full peer peer-checked:after:translate-x-full after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-pink-500"></div>
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
+          <AppearanceSettingsView
+            prefs={appearancePrefs}
+            onChange={(patch) => {
+              setAppearancePrefs(prev => {
+                const next = { ...prev, ...patch };
+                applyAstrolabeUiPreferences(next);
+                return next;
+              });
+              vscodeApi?.postMessage({ command: 'updateAppearanceSettings', ...patch });
+            }}
+          />
         )}
 
         {activeTab === 'Browser' && (
-          <div className="space-y-6">
-            <div className="glass-panel-dark rounded-2xl p-6">
-              <h3 className="text-sm font-bold text-white tracking-widest uppercase mb-6 flex items-center gap-2">
-                <svg className="w-4 h-4 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9" /></svg>
-                Agent Web Tools & Live Search
+          <div className="max-w-3xl space-y-8 animate-in fade-in duration-200">
+            <section className="space-y-4">
+              <h3 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider pb-2 border-b border-white/[0.07]">
+                Agent Web Tools &amp; Live Search
               </h3>
               
-              <div className="space-y-6">
+              <div className="space-y-5">
                 <div>
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="text-sm font-bold text-zinc-300">Search Engine Provider</h4>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <h4 className="text-sm font-medium text-zinc-100">Search Engine Provider</h4>
                     {searchProvider !== 'duckduckgo' && (
                       <a
                         href={
@@ -2176,8 +2305,8 @@ export default function SettingsApp() {
                       </a>
                     )}
                   </div>
-                  <p className="text-xs text-zinc-500 mb-3">
-                    Choose the real-time search engine used by the AI Agent when calling <code className="text-orange-400 font-mono text-[11px]">searchWeb</code>.
+                  <p className="text-xs text-zinc-400 mb-3">
+                    Real-time search engine used by the AI Agent when calling <code className="text-orange-400 font-mono text-[11px]">searchWeb</code>.
                   </p>
                   <select
                     value={searchProvider}
@@ -2195,26 +2324,26 @@ export default function SettingsApp() {
                         showNotification: false
                       });
                     }}
-                    className="w-full bg-zinc-950 border border-white/10 rounded-xl p-3 text-sm text-zinc-200 focus:border-orange-500 focus:ring-1 focus:ring-orange-500 outline-none cursor-pointer transition-colors"
+                    className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-2 text-xs text-zinc-100 focus:border-orange-500/60 outline-none cursor-pointer transition-colors"
                   >
-                    <option value="tavily">Tavily Search (Recommended for LLMs & Research)</option>
-                    <option value="firesearch">Firesearch / Firecrawl (Scraping & Clean Markdown)</option>
-                    <option value="tinyfish">TinyFish Search (Agentic Real-Time Discovery)</option>
-                    <option value="duckduckgo">DuckDuckGo (Free / No Key Required)</option>
+                    <option value="tavily" className="bg-[#232327]">Tavily Search (Recommended for LLMs &amp; Research)</option>
+                    <option value="firesearch" className="bg-[#232327]">Firesearch / Firecrawl (Scraping &amp; Clean Markdown)</option>
+                    <option value="tinyfish" className="bg-[#232327]">TinyFish Search (Agentic Real-Time Discovery)</option>
+                    <option value="duckduckgo" className="bg-[#232327]">DuckDuckGo (Free / No Key Required)</option>
                   </select>
                 </div>
 
                 {searchProvider !== 'duckduckgo' ? (
-                  <div className="rounded-xl border border-white/10 bg-black/40 p-4 space-y-3">
+                  <div className="pt-2 space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-zinc-300 uppercase tracking-wider">
+                      <label className="text-xs font-medium text-zinc-300">
                         {searchProvider === 'tavily'
                           ? 'Tavily API Key'
                           : searchProvider === 'firesearch'
                           ? 'Firesearch / Firecrawl API Key'
                           : 'TinyFish API Key'}
                       </label>
-                      <span className="text-[11px] text-zinc-500">Stored safely in encrypted extension storage</span>
+                      <span className="text-[11px] text-zinc-500">Stored in extension configuration</span>
                     </div>
 
                     <div className="flex gap-2">
@@ -2253,7 +2382,7 @@ export default function SettingsApp() {
                             }
                             setIsSearchKeySaved(false);
                           }}
-                          className="w-full bg-zinc-950 border border-white/15 rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-orange-500 transition-colors pr-14"
+                          className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-2 text-xs font-mono text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-orange-500/60 transition-colors pr-14"
                         />
                         <button
                           type="button"
@@ -2337,15 +2466,15 @@ export default function SettingsApp() {
                   </div>
                 )}
 
-                <div className="border-t border-white/5 pt-6">
-                  <div className="mb-2">
-                    <h4 className="text-sm font-bold text-zinc-300">Browser Automation Engine</h4>
-                    <p className="text-xs text-zinc-500 mt-1">
+                <div className="border-t border-white/[0.07] pt-6 space-y-3">
+                  <div>
+                    <h4 className="text-sm font-medium text-zinc-100">Browser Automation Engine</h4>
+                    <p className="text-xs text-zinc-400 mt-0.5">
                       Controls how the agent interacts with external websites and previews web applications.
                     </p>
                   </div>
 
-                  <div className="space-y-3 mt-4">
+                  <div className="divide-y divide-white/[0.06]">
                     <label
                       onClick={() => {
                         setBrowserEngine('headless');
@@ -2359,10 +2488,10 @@ export default function SettingsApp() {
                           showNotification: false
                         });
                       }}
-                      className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-all ${
+                      className={`flex items-start gap-3 py-3.5 px-2 rounded-md cursor-pointer transition-colors ${
                         browserEngine === 'headless'
-                          ? 'border-orange-500/40 bg-orange-500/10'
-                          : 'border-white/5 bg-zinc-950 hover:border-white/15'
+                          ? 'bg-orange-500/[0.07]'
+                          : 'hover:bg-white/[0.03]'
                       }`}
                     >
                       <input
@@ -2370,14 +2499,14 @@ export default function SettingsApp() {
                         name="browser"
                         checked={browserEngine === 'headless'}
                         onChange={() => {}}
-                        className="mt-0.5 w-4 h-4 text-orange-500 bg-zinc-900 border-white/20 focus:ring-orange-500"
+                        className="mt-0.5 w-4 h-4 accent-orange-400"
                       />
                       <div>
-                        <span className={`block text-sm font-bold ${browserEngine === 'headless' ? 'text-orange-400' : 'text-zinc-200'}`}>
+                        <span className={`block text-sm font-medium ${browserEngine === 'headless' ? 'text-orange-300' : 'text-zinc-200'}`}>
                           Headless Chrome (Native Agent)
                         </span>
                         <span className="block text-xs text-zinc-400 mt-0.5">
-                          Runs an invisible, fast Chromium background process. The AI Agent uses this to execute dynamic client-side JavaScript (React, Vue, SPAs), take DOM snapshots, and extract data from interactive websites.
+                          Runs an invisible Chromium background process for dynamic SPAs, DOM snapshots, and interactive websites.
                         </span>
                       </div>
                     </label>
@@ -2395,10 +2524,10 @@ export default function SettingsApp() {
                           showNotification: false
                         });
                       }}
-                      className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-all ${
+                      className={`flex items-start gap-3 py-3.5 px-2 rounded-md cursor-pointer transition-colors ${
                         browserEngine === 'webview'
-                          ? 'border-orange-500/40 bg-orange-500/10'
-                          : 'border-white/5 bg-zinc-950 hover:border-white/15'
+                          ? 'bg-orange-500/[0.07]'
+                          : 'hover:bg-white/[0.03]'
                       }`}
                     >
                       <input
@@ -2406,21 +2535,21 @@ export default function SettingsApp() {
                         name="browser"
                         checked={browserEngine === 'webview'}
                         onChange={() => {}}
-                        className="mt-0.5 w-4 h-4 text-orange-500 bg-zinc-900 border-white/20 focus:ring-orange-500"
+                        className="mt-0.5 w-4 h-4 accent-orange-400"
                       />
                       <div>
-                        <span className={`block text-sm font-bold ${browserEngine === 'webview' ? 'text-orange-400' : 'text-zinc-200'}`}>
+                        <span className={`block text-sm font-medium ${browserEngine === 'webview' ? 'text-orange-300' : 'text-zinc-200'}`}>
                           System Webview (Simple Browser)
                         </span>
                         <span className="block text-xs text-zinc-400 mt-0.5">
-                          Opens an interactive web preview inside the IDE editor tabs. Recommended for viewing localhost web development (e.g., <code className="text-zinc-300 font-mono">localhost:3000</code>), live frontend testing, and visual layout inspection.
+                          Opens an interactive preview inside IDE editor tabs for localhost development (e.g. <code className="text-zinc-300 font-mono">localhost:3000</code>).
                         </span>
                       </div>
                     </label>
                   </div>
                 </div>
               </div>
-            </div>
+            </section>
           </div>
         )}
         {activeTab === 'System' && (
@@ -2570,7 +2699,7 @@ export default function SettingsApp() {
                       className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                         loadTarget === 'primary' 
                           ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                          : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                          : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                       }`}
                     >
                       <div className="text-xs font-semibold">Primary Agent</div>
@@ -2585,7 +2714,7 @@ export default function SettingsApp() {
                       className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                         loadTarget === 'ghost' 
                           ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                          : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                          : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                       }`}
                     >
                       <div className="text-xs font-semibold">Inline Ghost</div>
@@ -2603,7 +2732,7 @@ export default function SettingsApp() {
                       className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                         loadTarget === 'diffusion' 
                           ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                          : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                          : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                       }`}
                     >
                       <div className="text-xs font-semibold">Vision & Diffusion</div>
@@ -2900,7 +3029,7 @@ export default function SettingsApp() {
 
                 {/* Companion Vision Projector for Primary LLM (Multimodal) */}
                 {loadTarget === 'primary' && localModels.some(m => m.id.toLowerCase().startsWith('mmproj-') || m.id.toLowerCase().includes('-mmproj-')) && (
-                  <div className="space-y-1.5 bg-zinc-950/40 p-3.5 rounded-xl border border-white/5">
+                  <div className="space-y-1.5 bg-white/[0.03] p-3.5 rounded-xl border border-white/5">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-semibold text-zinc-200">Multimodal Vision Projector (mmproj)</span>
@@ -2931,11 +3060,11 @@ export default function SettingsApp() {
                         <span className="text-xs font-semibold text-zinc-200">Diffusion Footprint</span>
                       </div>
                       <div className="flex items-center gap-3 font-mono text-xs">
-                        <div className="bg-zinc-950/80 border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
+                        <div className="bg-white/[0.04] border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
                           <span className="text-zinc-500 font-medium">Model Size</span>
                           <span className="font-bold text-zinc-200">{sizeGb.toFixed(2)} GB</span>
                         </div>
-                        <div className="bg-zinc-950/80 border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
+                        <div className="bg-white/[0.04] border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
                           <span className="text-zinc-500 font-medium">Resolution</span>
                           <span className="text-zinc-200 font-bold">{diffusionResolution}</span>
                         </div>
@@ -2958,11 +3087,11 @@ export default function SettingsApp() {
                         )}
                       </div>
                       <div className="flex items-center gap-3 font-mono text-xs">
-                        <div className="bg-zinc-950/80 border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
+                        <div className="bg-white/[0.04] border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
                           <span className="text-zinc-500 font-medium">GPU VRAM</span>
                           <span className="font-bold text-zinc-200">{estimatedGpuGb} GB</span>
                         </div>
-                        <div className="bg-zinc-950/80 border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
+                        <div className="bg-white/[0.04] border border-white/5 px-2.5 py-1 rounded-lg flex items-center gap-1.5">
                           <span className="text-zinc-500 font-medium">Total RAM</span>
                           <span className="text-zinc-200 font-bold">{estimatedTotalGb} GB</span>
                         </div>
@@ -2971,18 +3100,18 @@ export default function SettingsApp() {
 
                     {/* Real-time Flash Attention Memory Breakdown Mini-Bar */}
                     <div className="grid grid-cols-3 gap-2 pt-2 border-t border-white/5 text-[11px] font-mono">
-                      <div className="bg-zinc-950/50 px-2.5 py-1.5 rounded-lg border border-white/5">
+                      <div className="bg-white/[0.03] px-2.5 py-1.5 rounded-lg border border-white/5">
                         <div className="text-zinc-500 text-[10px]">Model Weights</div>
                         <div className="text-zinc-300 font-semibold">{weightsGpuGb.toFixed(2)} GB</div>
                       </div>
-                      <div className="bg-zinc-950/50 px-2.5 py-1.5 rounded-lg border border-white/5">
+                      <div className="bg-white/[0.03] px-2.5 py-1.5 rounded-lg border border-white/5">
                         <div className="text-zinc-500 text-[10px]">KV Cache ({Math.round(ctxSize / 1024)}k, {kvQuant.toUpperCase()})</div>
                         <div className="text-zinc-300 font-semibold">
                           {(flashAttn ? faKvGb : stdKvGb).toFixed(2)} GB 
                           {flashAttn && <span className="text-zinc-400 text-[9px] ml-1">(-{((stdKvGb - faKvGb) * offloadRatio).toFixed(2)}G)</span>}
                         </div>
                       </div>
-                      <div className="bg-zinc-950/50 px-2.5 py-1.5 rounded-lg border border-white/5">
+                      <div className="bg-white/[0.03] px-2.5 py-1.5 rounded-lg border border-white/5">
                         <div className="text-zinc-500 text-[10px]">Attn Scratch Buffer</div>
                         <div className="text-zinc-300 font-semibold">
                           {flashAttn ? (
@@ -3007,7 +3136,7 @@ export default function SettingsApp() {
                   <select
                     value={effectiveModelPath}
                     onChange={(e) => setSelectedModelToLoad(e.target.value)}
-                    className="w-full bg-zinc-950/80 border border-white/10 rounded-xl px-3 py-2 text-xs text-zinc-200 font-mono focus:outline-none focus:border-zinc-500 cursor-pointer"
+                    className="w-full bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2 text-xs text-zinc-200 font-mono focus:outline-none focus:border-zinc-500 cursor-pointer"
                   >
                     {localModels.map((m) => (
                       <option key={m.id} value={m.id}>
@@ -3015,7 +3144,7 @@ export default function SettingsApp() {
                       </option>
                     ))}
                   </select>
-                  <div className="bg-zinc-950/40 border border-white/5 rounded-xl px-3 py-2 flex flex-wrap items-center gap-2">
+                  <div className="bg-white/[0.03] border border-white/5 rounded-xl px-3 py-2 flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium text-zinc-200 truncate">{displayName}</span>
                     <span className="text-[10px] font-mono font-semibold bg-zinc-800 text-zinc-300 px-2 py-0.5 rounded border border-white/5">{quant}</span>
                     <span className="text-[10px] font-mono font-semibold bg-zinc-800 text-zinc-300 px-2 py-0.5 rounded border border-white/5">{paramSize}</span>
@@ -3057,7 +3186,7 @@ export default function SettingsApp() {
                               className={`p-2.5 rounded-xl text-left border transition-all cursor-pointer relative ${
                                 isSelected 
                                   ? 'bg-blue-600/20 text-white border-blue-500/60 ring-1 ring-blue-500/40 shadow-sm shadow-blue-500/10' 
-                                  : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300 hover:bg-zinc-900/50'
+                                  : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300 hover:bg-zinc-900/50'
                               }`}
                             >
                               <div className="flex items-center justify-between">
@@ -3086,7 +3215,7 @@ export default function SettingsApp() {
                           type="number"
                           value={diffusionSteps}
                           onChange={(e) => setDiffusionSteps(Math.max(1, Math.min(60, Number(e.target.value))))}
-                          className="w-20 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-blue-500/50"
+                          className="w-20 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-blue-500/50"
                           min={1}
                           max={60}
                         />
@@ -3129,7 +3258,7 @@ export default function SettingsApp() {
                           step={0.5}
                           value={diffusionCfgScale}
                           onChange={(e) => setDiffusionCfgScale(Math.max(1.0, Math.min(20.0, Number(e.target.value))))}
-                          className="w-20 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-blue-500/50"
+                          className="w-20 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-blue-500/50"
                           min={1.0}
                           max={20.0}
                         />
@@ -3197,7 +3326,7 @@ export default function SettingsApp() {
                           type="number"
                           value={ctxSize}
                           onChange={(e) => setCtxSize(Math.max(1024, Math.min(maxContextLength, Number(e.target.value))))}
-                          className="w-28 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                          className="w-28 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                           step={1024}
                           min={1024}
                           max={maxContextLength}
@@ -3244,7 +3373,7 @@ export default function SettingsApp() {
                           type="number"
                           value={maxTokens}
                           onChange={(e) => setMaxTokens(Math.max(512, Math.min(ctxSize, Number(e.target.value))))}
-                          className="w-28 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                          className="w-28 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                           step={1024}
                           min={512}
                           max={ctxSize}
@@ -3294,7 +3423,7 @@ export default function SettingsApp() {
                         type="number"
                         value={nGPULayers < 0 ? totalModelLayers : nGPULayers}
                         onChange={(e) => setNGPULayers(Number(e.target.value))}
-                        className="w-24 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                        className="w-24 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                         min={0}
                         max={totalModelLayers}
                       />
@@ -3330,7 +3459,7 @@ export default function SettingsApp() {
                       type="number"
                       value={nThreads}
                       onChange={(e) => setNThreads(Math.max(1, Number(e.target.value)))}
-                      className="w-24 bg-zinc-950 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                      className="w-24 bg-white/[0.04] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                       min={1}
                       max={16}
                     />
@@ -3354,7 +3483,7 @@ export default function SettingsApp() {
                     {/* Batch Sizes (Evaluation & Physical) */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {/* Evaluation Batch Size (n_batch) */}
-                      <div className="space-y-1.5 bg-zinc-950/40 p-3.5 rounded-xl border border-white/5">
+                      <div className="space-y-1.5 bg-white/[0.03] p-3.5 rounded-xl border border-white/5">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-1">
                             <span className="text-[11px] font-medium text-zinc-300">Evaluation Batch</span>
@@ -3364,7 +3493,7 @@ export default function SettingsApp() {
                             type="number"
                             value={nBatch}
                             onChange={(e) => setNBatch(Math.max(128, Number(e.target.value)))}
-                            className="w-16 bg-zinc-950 border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                            className="w-16 bg-white/[0.04] border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                             step={128}
                             min={128}
                             max={4096}
@@ -3382,7 +3511,7 @@ export default function SettingsApp() {
                       </div>
 
                       {/* Physical Batch Size (n_ubatch) */}
-                      <div className="space-y-1.5 bg-zinc-950/40 p-3.5 rounded-xl border border-white/5">
+                      <div className="space-y-1.5 bg-white/[0.03] p-3.5 rounded-xl border border-white/5">
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-1">
                             <span className="text-[11px] font-medium text-zinc-300">Physical Batch</span>
@@ -3392,7 +3521,7 @@ export default function SettingsApp() {
                             type="number"
                             value={nUbatch}
                             onChange={(e) => setNUbatch(Math.max(64, Number(e.target.value)))}
-                            className="w-16 bg-zinc-950 border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                            className="w-16 bg-white/[0.04] border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                             step={64}
                             min={64}
                             max={1024}
@@ -3411,7 +3540,7 @@ export default function SettingsApp() {
                     </div>
 
                     {/* Model Sampling Temperature */}
-                    <div className="space-y-1.5 bg-zinc-950/40 p-3.5 rounded-xl border border-white/5">
+                    <div className="space-y-1.5 bg-white/[0.03] p-3.5 rounded-xl border border-white/5">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11px] font-medium text-zinc-300">Model Temperature</span>
@@ -3423,7 +3552,7 @@ export default function SettingsApp() {
                           type="number"
                           value={modelTemperature}
                           onChange={(e) => setModelTemperature(Math.max(0, Math.min(1.5, Number(e.target.value))))}
-                          className="w-16 bg-zinc-950 border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
+                          className="w-16 bg-white/[0.04] border border-white/10 rounded-lg px-2 py-0.5 text-xs text-right font-mono text-white focus:outline-none focus:border-sky-500/50"
                           step={0.05}
                           min={0}
                           max={1.5}
@@ -3460,7 +3589,7 @@ export default function SettingsApp() {
                           className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                             kvQuant === 'q8_0' 
                               ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                              : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                              : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                           }`}
                         >
                           <div className="text-xs font-semibold">Q8_0</div>
@@ -3472,7 +3601,7 @@ export default function SettingsApp() {
                           className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                             kvQuant === 'q4_0' 
                               ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                              : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                              : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                           }`}
                         >
                           <div className="text-xs font-semibold">Q4_0</div>
@@ -3484,7 +3613,7 @@ export default function SettingsApp() {
                           className={`px-3 py-2 rounded-xl text-left border transition-colors ${
                             kvQuant === 'f16' 
                               ? 'bg-zinc-800 text-zinc-100 border-zinc-600 shadow-sm' 
-                              : 'bg-zinc-950/40 text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
+                              : 'bg-white/[0.03] text-zinc-400 border-white/5 hover:border-white/10 hover:text-zinc-300'
                           }`}
                         >
                           <div className="text-xs font-semibold">FP16</div>

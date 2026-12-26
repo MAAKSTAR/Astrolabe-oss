@@ -131,6 +131,9 @@ jobs:
           if [ -d "src/stable/extensions/exovonhub/media" ]; then
             cp -r src/stable/extensions/exovonhub/media dist-linux/astrolabe/resources/app/extensions/exovonhub/
           fi
+          if [ -d "src/stable/extensions/exovonhub/skills" ]; then
+            cp -r src/stable/extensions/exovonhub/skills dist-linux/astrolabe/resources/app/extensions/exovonhub/
+          fi
           
           # Inject Motion Studio & icons (exclude heavyweight node_modules)
           mkdir -p dist-linux/astrolabe/astrolabe-motion-studio
@@ -323,6 +326,9 @@ jobs:
           fi
           if [ -d "src/stable/extensions/exovonhub/media" ]; then
             cp -r src/stable/extensions/exovonhub/media dist-win/astrolabe/resources/app/extensions/exovonhub/
+          fi
+          if [ -d "src/stable/extensions/exovonhub/skills" ]; then
+            cp -r src/stable/extensions/exovonhub/skills dist-win/astrolabe/resources/app/extensions/exovonhub/
           fi
           
           # Inject Motion Studio & icons & docs (exclude heavyweight node_modules)

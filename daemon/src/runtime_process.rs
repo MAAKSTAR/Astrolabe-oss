@@ -29,6 +29,7 @@ pub struct ExternalEndpointEngine {
     pub runtime_id: String,
     pub endpoint_url: String,
     pub model_name: String,
+    pub ctx_size: Option<u32>,
 }
 
 impl ExternalEndpointEngine {

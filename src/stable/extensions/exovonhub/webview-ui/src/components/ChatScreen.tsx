@@ -1,7 +1,6 @@
 import React from 'react';
-import type { Message, VsCodeApi } from '../types';
+import type { Message, TaskChecklistState, UserQuestionAnswer, VsCodeApi } from '../types';
 import ReactMarkdown from 'react-markdown';
-import rehypeHighlight from 'rehype-highlight';
 import rehypeRaw from 'rehype-raw';
 import remarkGfm from 'remark-gfm';
 import 'highlight.js/styles/atom-one-dark.css';
@@ -18,17 +17,18 @@ import {
   type ContextFileItem,
 } from '../utils/dragDropContext';
 import {
-  TerminalCommandIcon,
-  CodeEditIcon,
   PlanIcon
 } from './icons/AnimatedToolIcons';
 import { TaskProgressCard } from './TaskProgressCard';
+import { ChangedFilesCard } from './ChangedFilesCard';
 import { LinkChoicePopover } from './LinkChoicePopover';
 import { ReasoningPopover } from './ReasoningPopover';
 import { AtMentionPopover, type AtMentionCandidate } from './AtMentionPopover';
 import { SlashCommandPopover } from './SlashCommandPopover';
 import type { ReasoningCapabilities, ReasoningEffort, ReasoningMode } from '../utils/reasoningSupport';
 import { applyAtMentionReplacement, detectAtMentionQuery, scoreWorkspaceFuzzy } from '../utils/fuzzyFileMatch';
+import { QueuedMessagesBar, type QueuedPromptItem } from './QueuedMessagesBar';
+import { TaskChecklistBar } from './TaskChecklistBar';
 import {
   applySlashReplacement,
   buildSlashOptions,
@@ -37,193 +37,11 @@ import {
   type SlashCommandOption,
 } from '../utils/slashCommandMatch';
 import { partitionTimelineIntoBlocks } from '../utils/timelineBlocks';
-
-function renderSafeMarkdownLink(
-  href: string | undefined,
-  children: React.ReactNode,
-  vscodeApi?: VsCodeApi,
-  onSelectLink?: (url: string, e: React.MouseEvent) => void,
-) {
-  const trigger = (e: React.MouseEvent | React.KeyboardEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if ('nativeEvent' in e && typeof (e.nativeEvent as Event).stopImmediatePropagation === 'function') {
-      (e.nativeEvent as Event).stopImmediatePropagation();
-    }
-    if (!href) return;
-    if (href.startsWith('http://') || href.startsWith('https://')) {
-      if (onSelectLink && 'clientX' in e) {
-        onSelectLink(href, e);
-      } else if (onSelectLink) {
-        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-        onSelectLink(href, { clientX: rect.left, clientY: rect.bottom } as unknown as React.MouseEvent);
-      } else {
-        vscodeApi?.postMessage({ command: 'openBrowserPreview', url: href });
-      }
-    } else {
-      vscodeApi?.postMessage({ command: 'openFile', path: href });
-    }
-  };
-
-  return (
-    <span
-      role="link"
-      tabIndex={0}
-      data-href={href}
-      title={href}
-      onClick={trigger}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          trigger(e);
-        }
-      }}
-      className="text-zinc-200 hover:text-white underline underline-offset-2 decoration-zinc-500 hover:decoration-zinc-300 cursor-pointer transition-colors"
-    >
-      {children}
-    </span>
-  );
-}
-
-function TypewriterMarkdown({ content, chatEndRef, disableAnimation, vscodeApi, onSelectLink }: { content: string; chatEndRef?: React.RefObject<HTMLDivElement | null>, disableAnimation?: boolean; vscodeApi?: VsCodeApi; onSelectLink?: (url: string, e: React.MouseEvent) => void }) {
-  const [displayed, setDisplayed] = React.useState(disableAnimation ? content : '');
-  const indexRef = React.useRef(disableAnimation ? content.length : 0);
-
-  React.useEffect(() => {
-    if (disableAnimation) {
-      setDisplayed(content);
-      indexRef.current = content.length;
-      return;
-    }
-
-    if (indexRef.current >= content.length) {
-      setDisplayed(content);
-      return;
-    }
-
-    const interval = setInterval(() => {
-      if (indexRef.current < content.length) {
-        const remaining = content.length - indexRef.current;
-        const chunk = Math.max(8, Math.ceil(remaining / 4));
-        indexRef.current = Math.min(content.length, indexRef.current + chunk);
-
-        setDisplayed(content.slice(0, indexRef.current));
-
-        if (chatEndRef?.current) {
-          chatEndRef.current.scrollIntoView({ behavior: 'auto' });
-        }
-      } else {
-        clearInterval(interval);
-      }
-    }, 20);
-    return () => clearInterval(interval);
-  }, [content, chatEndRef, disableAnimation]);
-
-  return (
-    <div className="animate-fade-in text-zinc-200">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeRaw, rehypeHighlight]}
-        urlTransform={safeMarkdownUrlTransform}
-        components={{
-          img: ({ src, alt, ...props }) => {
-            if (!src) return null;
-            return (
-              <img
-                src={src}
-                alt={alt || 'Generated image'}
-                className="w-full max-w-md rounded-2xl border border-white/10 shadow-xl object-contain my-2 bg-zinc-950/60"
-                onError={(e) => {
-                  (e.currentTarget as HTMLImageElement).style.display = 'none';
-                }}
-                {...props}
-              />
-            );
-          },
-          h1: ({ children }) => <h1 className="text-[20px] font-bold text-white mt-5 mb-2.5 pb-2 border-b border-white/10">{children}</h1>,
-          h2: ({ children }) => <h2 className="text-[17.5px] font-bold text-white mt-4 mb-2 pb-1 border-b border-white/5">{children}</h2>,
-          h3: ({ children }) => <h3 className="text-[16px] font-semibold text-zinc-100 mt-3.5 mb-1.5">{children}</h3>,
-          h4: ({ children }) => <h4 className="text-[15px] font-semibold text-zinc-200 mt-3 mb-1">{children}</h4>,
-          p: ({ children }) => <p className="text-[15px] leading-[1.6] mb-3 last:mb-0 text-zinc-200 font-sans">{children}</p>,
-          ul: ({ children }) => <ul className="list-disc list-inside space-y-1.5 my-2.5 text-[15px] text-zinc-200 pl-1 leading-[1.6]">{children}</ul>,
-          ol: ({ children }) => <ol className="list-decimal list-inside space-y-1.5 my-2.5 text-[15px] text-zinc-200 pl-1 leading-[1.6]">{children}</ol>,
-          li: ({ children }) => <li className="text-[15px] leading-[1.6] text-zinc-200">{children}</li>,
-          blockquote: ({ children }) => <blockquote className="my-3 border-l-2 border-white/25 bg-zinc-900/60 py-2 px-3.5 rounded-r-lg text-zinc-300 text-[14.5px] leading-relaxed italic">{children}</blockquote>,
-          table: ({ children }) => (
-            <div className="my-3 overflow-x-auto rounded-xl border border-white/10 bg-zinc-950/60">
-              <table className="w-full text-left text-[13.5px] border-collapse font-sans">{children}</table>
-            </div>
-          ),
-          thead: ({ children }) => <thead className="bg-zinc-900 border-b border-white/10 text-zinc-200 font-semibold uppercase text-xs tracking-wider">{children}</thead>,
-          tbody: ({ children }) => <tbody className="divide-y divide-white/5 text-zinc-300">{children}</tbody>,
-          tr: ({ children }) => <tr className="hover:bg-white/5 transition-colors">{children}</tr>,
-          th: ({ children }) => <th className="px-3.5 py-2.5 font-medium">{children}</th>,
-          td: ({ children }) => <td className="px-3.5 py-2.5 text-zinc-200">{children}</td>,
-          hr: () => <hr className="my-4 border-white/10" />,
-          a: ({ href, children }) => renderSafeMarkdownLink(href, children, vscodeApi, onSelectLink),
-          code({ inline, className, children, ...props }: React.ComponentPropsWithoutRef<'code'> & { inline?: boolean; node?: unknown }) {
-            const match = /language-(\w+)/.exec(className || '');
-            if (!inline && match) {
-              return (
-                <div className="relative group mt-3 mb-3 border border-zinc-800 rounded-xl overflow-hidden bg-zinc-950">
-                  <div className="flex items-center justify-between bg-zinc-900 border-b border-zinc-800 px-3.5 py-2 select-none">
-                    <span className="text-[12px] font-mono text-zinc-400 uppercase tracking-wider">{match[1]}</span>
-                    <button
-                      onClick={(e) => {
-                        navigator.clipboard.writeText(String(children).replace(/\n$/, ''));
-                        const btn = e.currentTarget;
-                        btn.textContent = 'Copied!';
-                        setTimeout(() => btn.textContent = 'Copy', 2000);
-                      }}
-                      className="text-[11.5px] text-zinc-400 hover:text-zinc-200 font-mono transition-colors cursor-pointer px-2 py-0.5 rounded hover:bg-white/5"
-                    >
-                      Copy
-                    </button>
-                  </div>
-                  <div className="p-3.5 overflow-x-auto scrollbar-thin text-[13px] font-mono leading-relaxed text-zinc-200">
-                    <code className={className} {...props}>
-                      {children}
-                    </code>
-                  </div>
-                </div>
-              );
-            }
-
-            const rawText = String(children).trim();
-            const isFilePath = rawText.length > 2 && (
-              /\.(md|markdown|ts|tsx|js|jsx|json|py|html|css|scss|yaml|yml|rs|go|c|cpp|h|java|png|jpe?g|gif|svg|webp|sh|bash)$/i.test(rawText) ||
-              rawText.startsWith('docs/') ||
-              rawText.startsWith('./') ||
-              rawText.startsWith('/')
-            );
-
-            if (isFilePath) {
-              return (
-                <code
-                  onClick={() => {
-                    vscodeApi?.postMessage({ command: 'openFile', path: rawText });
-                  }}
-                  title={`Click to open ${rawText}`}
-                  className="bg-white/[0.06] hover:bg-white/[0.11] text-zinc-200 hover:text-white px-1.5 py-0.5 rounded font-mono text-[12.5px] cursor-pointer transition-colors inline-block underline decoration-white/25 hover:decoration-white/50 underline-offset-2"
-                  {...props}
-                >
-                  {children}
-                </code>
-              );
-            }
-
-            return (
-              <code className="bg-white/[0.06] px-1.5 py-0.5 rounded text-zinc-200 font-mono text-[12.5px] font-normal" {...props}>
-                {children}
-              </code>
-            );
-          }
-        }}
-      >
-        {displayed}
-      </ReactMarkdown>
-    </div>
-  );
-}
+import { RelaxedStreamingMarkdown, renderSafeMarkdownLink } from './RelaxedStreamingMarkdown';
+import { UserQuestionCard } from './UserQuestionCard';
+import { CommandApprovalCard, FileApprovalCard } from './InlineApprovalCard';
+import { StickyTurnHeader } from './StickyTurnHeader';
+import { groupMessagesIntoTurns } from '../utils/chatTurns';
 
 interface ChatScreenProps {
   messages: Message[];
@@ -251,6 +69,8 @@ interface ChatScreenProps {
   onCompactContext?: () => void;
   onClearContext?: () => void;
   handlePlanApproval?: (approved: boolean) => void;
+  onSubmitUserQuestion?: (questionId: string, answers: UserQuestionAnswer[]) => void;
+  onDismissUserQuestion?: (questionId: string) => void;
   selectedModel?: string;
   inspectorActive?: boolean;
   handleModelChange?: (model: string) => void;
@@ -284,6 +104,11 @@ interface ChatScreenProps {
   }>;
   currentContextTokens?: number;
   maxContextTokens?: number;
+  queuedMessages?: QueuedPromptItem[];
+  onEditQueuedMessage?: (id: string, newText: string) => void;
+  onRemoveQueuedMessage?: (id: string) => void;
+  onClearQueuedMessages?: () => void;
+  taskChecklist?: TaskChecklistState | null;
 }
 
 type ExtendedChatMessage = Message & {
@@ -534,6 +359,8 @@ export function ChatScreen({
   onCompactContext,
   onClearContext,
   handlePlanApproval,
+  onSubmitUserQuestion,
+  onDismissUserQuestion,
   selectedModel,
   inspectorActive,
   handleModelChange,
@@ -555,6 +382,11 @@ export function ChatScreen({
   discoveredSkills = [],
   selectedSkills = [],
   setSelectedSkills,
+  queuedMessages = [],
+  onEditQueuedMessage,
+  onRemoveQueuedMessage,
+  onClearQueuedMessages,
+  taskChecklist,
 }: ChatScreenProps) {
   // Smart Scroll state
   const [autoScroll, setAutoScroll] = React.useState(true);
@@ -1012,10 +844,66 @@ export function ChatScreen({
         role="log"
         aria-live="polite"
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto pr-1 min-h-0 py-2 scrollbar-thin"
+        className="flex-1 overflow-y-auto pr-1 min-h-0 pt-0 pb-2 astrolabe-card-scroll"
       >
         <div className="max-w-4xl mx-auto w-full px-2 space-y-4">
-        {messages.map((msg, idx) => {
+        {(() => {
+          const renderUserPromptContent = (msg: Message) => (
+            <>
+              {msg.images && msg.images.length > 0 && (
+                <div className="flex flex-wrap gap-2 mb-2">
+                  {msg.images.map((imgData, imgIdx) => (
+                    <img key={imgIdx} src={imgData} alt="Attached" className="max-h-28 rounded-md border border-white/10 object-contain" />
+                  ))}
+                </div>
+              )}
+              {msg.contextFiles && msg.contextFiles.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {msg.contextFiles.map((fileLabel, fileIdx) => (
+                    <span
+                      key={fileIdx}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.05] text-[11px] font-mono text-zinc-300"
+                    >
+                      <span className="truncate max-w-[220px]">{fileLabel}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {msg.skills && msg.skills.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {msg.skills.map((skillId, skillIdx) => (
+                    <span
+                      key={skillIdx}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] text-[11px] font-mono text-zinc-200"
+                    >
+                      <span className="text-zinc-400">/</span>
+                      <span>{skillId}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {msg.text && (
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  rehypePlugins={[rehypeRaw]}
+                  urlTransform={safeMarkdownUrlTransform}
+                  components={{
+                    p: ({ children }) => <p className="mb-1.5 last:mb-0 text-zinc-100 text-[14px] leading-[1.55] font-sans">{children}</p>,
+                    a: ({ href, children }) => renderSafeMarkdownLink(href, children, vscodeApi, handleSelectLink),
+                    code: ({ inline, className, children, ...props }: React.ComponentPropsWithoutRef<'code'> & { inline?: boolean; node?: unknown }) => (
+                      <code className="bg-white/[0.07] px-1.5 py-0.5 rounded text-zinc-200 font-mono text-[12px] font-normal" {...props}>
+                        {children}
+                      </code>
+                    )
+                  }}
+                >
+                  {msg.text}
+                </ReactMarkdown>
+              )}
+            </>
+          );
+
+          const renderMessageItem = (msg: Message, idx: number) => {
           if (msg.contextMarkerType === 'cleared') {
             return (
               <div key={msg.id} className="my-3 flex flex-col items-center">
@@ -1039,6 +927,11 @@ export function ChatScreen({
             !msg.isGeneratingImage &&
             !msg.isHistory &&
             !msg.endTime &&
+            !msg.isUserQuestion &&
+            !msg.isCommandApproval &&
+            !msg.isFileApproval &&
+            !msg.isPlanReview &&
+            !msg.contextMarkerType &&
             idx === messages.length - 1 &&
             isAgentThinking;
 
@@ -1126,10 +1019,20 @@ export function ChatScreen({
                 );
                 if (!hasInterleavedText) {
                   return msg.sender === 'agent' && !msg.isGeneratingImage && effectiveTimeline && effectiveTimeline.length > 0 ? (
-                    <TaskProgressCard msg={{ ...msg, timeline: effectiveTimeline }} onSelectLink={handleSelectLink} />
+                    <TaskProgressCard
+                      msg={{ ...msg, timeline: effectiveTimeline }}
+                      onSelectLink={handleSelectLink}
+                      onOpenFile={({ filePath, lineInfo, isEdit }) =>
+                        vscodeApi?.postMessage({ command: 'openFile', path: filePath, lineInfo, edit: isEdit })
+                      }
+                      onOpenPlan={({ title, planMarkdown }) =>
+                        vscodeApi?.postMessage({ command: 'openPlan', title, planMarkdown })
+                      }
+                    />
                   ) : null;
                 }
                 const blocks = partitionTimelineIntoBlocks(effectiveTimeline);
+                const lastStepsIdx = blocks.reduce((acc, b, i) => (b.kind === 'steps' ? i : acc), -1);
                 return (
                   <div className="w-full space-y-2">
                     {blocks.map((block, bIdx) =>
@@ -1137,11 +1040,18 @@ export function ChatScreen({
                         <TaskProgressCard
                           key={`steps-${bIdx}`}
                           msg={{ ...msg, timeline: block.items }}
+                          showTerminalStatus={bIdx === lastStepsIdx}
                           onSelectLink={handleSelectLink}
+                          onOpenFile={({ filePath, lineInfo, isEdit }) =>
+                            vscodeApi?.postMessage({ command: 'openFile', path: filePath, lineInfo, edit: isEdit })
+                          }
+                          onOpenPlan={({ title, planMarkdown }) =>
+                            vscodeApi?.postMessage({ command: 'openPlan', title, planMarkdown })
+                          }
                         />
                       ) : (
                         <div key={block.id} className="py-1 px-1 text-[15px] leading-[1.6] font-sans markdown-body select-text text-zinc-200">
-                          <TypewriterMarkdown
+                          <RelaxedStreamingMarkdown
                             content={block.content}
                             chatEndRef={chatEndRef}
                             disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1 || !block.isLastText)}
@@ -1198,6 +1108,7 @@ export function ChatScreen({
                   !msg.isCommandApproval &&
                   !msg.isFileApproval &&
                   !msg.isPlanReview &&
+                  !msg.isUserQuestion &&
                   msg.contextMarkerType !== 'compacted' &&
                   !isCompactedOnly;
                 if (!hasBubbleContent && !showAgentFooter) return null;
@@ -1292,7 +1203,7 @@ export function ChatScreen({
                     </div>
                   )}
                   {bodyText && !msg.isCommandApproval && !msg.isFileApproval && !msg.isPlanReview && (msg.sender === 'agent' ? (
-                    <TypewriterMarkdown content={bodyText} chatEndRef={chatEndRef} disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1)} vscodeApi={vscodeApi} onSelectLink={handleSelectLink} />
+                    <RelaxedStreamingMarkdown content={bodyText} chatEndRef={chatEndRef} disableAnimation={Boolean(msg.isHistory || msg.endTime || idx < messages.length - 1)} vscodeApi={vscodeApi} onSelectLink={handleSelectLink} />
                   ) : (
                     <div className="text-zinc-100 text-[15px] leading-[1.6]">
                       <ReactMarkdown
@@ -1316,54 +1227,90 @@ export function ChatScreen({
                 </div>
                 )}
 
-                {/* Agent Token Metrics & Action Footer (Always visible) */}
+                {/* Per-Turn Changed Files Diff Summary Card */}
+                {msg.sender === 'agent' && msg.turnDiff && msg.turnDiff.files.length > 0 && (
+                  <ChangedFilesCard
+                    turnDiff={msg.turnDiff}
+                    onOpenDiff={(file) => {
+                      vscodeApi?.postMessage({ command: 'openTurnFileDiff', file });
+                    }}
+                    onReviewAll={(files) => {
+                      vscodeApi?.postMessage({ command: 'reviewTurnDiffs', files });
+                    }}
+                  />
+                )}
+
+                {/* Agent Token Metrics & Action Footer (Compact single-line; full stats on hover) */}
                 {showAgentFooter ? (
-                  <div className="flex items-center justify-between gap-3 mt-2 pt-1.5 border-t border-white/[0.06] select-none text-[10.5px] font-mono text-zinc-500">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      {msg.metrics?.total_tokens || (msg.metrics?.prompt_tokens && msg.metrics?.completion_tokens) ? (
-                        <span className="truncate">
-                          <span className="text-zinc-300 font-medium">{((msg.metrics.total_tokens ?? ((msg.metrics.prompt_tokens || 0) + (msg.metrics.completion_tokens || 0)))).toLocaleString()}</span> tokens
-                          <span className="text-zinc-500 font-normal ml-1.5">
-                            ({(msg.metrics.prompt_tokens || 0).toLocaleString()} in · {(msg.metrics.completion_tokens || 0).toLocaleString()} out)
-                            {(() => {
-                              const formatTps = (v: number) => (v >= 10 ? Math.round(v) : v.toFixed(1));
-                              const outTps = msg.metrics?.completion_tps ?? msg.metrics?.tps;
-                              const prefillTps = msg.metrics?.prompt_tps;
-                              const parts: string[] = [];
-                              if (typeof outTps === 'number' && Number.isFinite(outTps) && outTps > 0) {
-                                parts.push(`${formatTps(outTps)} avg out tps`);
-                              }
-                              if (typeof prefillTps === 'number' && Number.isFinite(prefillTps) && prefillTps > 0) {
-                                parts.push(`${formatTps(prefillTps)} avg prefill tps`);
-                              }
-                              return parts.length > 0 ? ` · ${parts.join(' · ')}` : null;
-                            })()}
-                            {msg.autoCompaction && (
-                              <span className="ml-1.5 text-zinc-400">
-                                · compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()}→~{msg.autoCompaction.afterTokens.toLocaleString()}
-                              </span>
-                            )}
-                          </span>
-                        </span>
-                      ) : msg.promptTokens ? (
-                        <span>
-                          <span className="text-zinc-300 font-medium">{msg.promptTokens.toLocaleString()}</span> prompt tokens
-                          {msg.autoCompaction && (
-                            <span className="ml-1.5 text-zinc-400">
-                              · compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()}→~{msg.autoCompaction.afterTokens.toLocaleString()}
+                  <div className="flex items-center justify-between gap-2 mt-2 pt-1.5 border-t border-white/[0.06] select-none text-[11px] font-mono text-zinc-500">
+                    <div className="flex items-center gap-1.5 min-w-0 truncate">
+                      {(() => {
+                        const fmtCompactTok = (n: number) =>
+                          n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 1 : 1)}k` : String(n);
+                        const fmtTps = (v: number) => (v >= 100 ? String(Math.round(v)) : v.toFixed(1));
+                        const totalTok =
+                          msg.metrics?.total_tokens ??
+                          ((msg.metrics?.prompt_tokens || 0) + (msg.metrics?.completion_tokens || 0));
+                        const outTps = msg.metrics?.completion_tps ?? msg.metrics?.tps;
+                        const prefillTps = msg.metrics?.prompt_tps;
+
+                        if (totalTok > 0) {
+                          const detailParts = [
+                            `${totalTok.toLocaleString()} total (${(msg.metrics?.prompt_tokens || 0).toLocaleString()} in · ${(msg.metrics?.completion_tokens || 0).toLocaleString()} out)`,
+                          ];
+                          if (typeof outTps === 'number' && Number.isFinite(outTps) && outTps > 0) {
+                            detailParts.push(`${fmtTps(outTps)} avg out t/s`);
+                          }
+                          if (typeof prefillTps === 'number' && Number.isFinite(prefillTps) && prefillTps > 0) {
+                            detailParts.push(`${fmtTps(prefillTps)} avg prefill t/s`);
+                          }
+                          if (msg.autoCompaction) {
+                            detailParts.push(
+                              `compacted ~${msg.autoCompaction.beforeTokens.toLocaleString()}→~${msg.autoCompaction.afterTokens.toLocaleString()}`,
+                            );
+                          }
+                          return (
+                            <span
+                              title={detailParts.join(' · ')}
+                              className="inline-flex items-center gap-1.5 truncate cursor-default"
+                            >
+                              <span className="text-zinc-400 tabular-nums">{fmtCompactTok(totalTok)} tok</span>
+                              {typeof outTps === 'number' && Number.isFinite(outTps) && outTps > 0 && (
+                                <span className="text-zinc-500 tabular-nums">· {fmtTps(outTps)} t/s</span>
+                              )}
+                              {msg.autoCompaction && (
+                                <span className="text-zinc-500">· compacted</span>
+                              )}
                             </span>
-                          )}
-                        </span>
-                      ) : msg.autoCompaction ? (
-                        <span className="text-zinc-400">
-                          KV compacted ~{msg.autoCompaction.beforeTokens.toLocaleString()} → ~{msg.autoCompaction.afterTokens.toLocaleString()}
-                        </span>
-                      ) : null}
+                          );
+                        }
+                        if (msg.promptTokens) {
+                          const title = msg.autoCompaction
+                            ? `${msg.promptTokens.toLocaleString()} prompt tokens · compacted ~${msg.autoCompaction.beforeTokens.toLocaleString()}→~${msg.autoCompaction.afterTokens.toLocaleString()}`
+                            : `${msg.promptTokens.toLocaleString()} prompt tokens`;
+                          return (
+                            <span title={title} className="truncate text-zinc-400 tabular-nums">
+                              {fmtCompactTok(msg.promptTokens)} in{msg.autoCompaction ? ' · compacted' : ''}
+                            </span>
+                          );
+                        }
+                        if (msg.autoCompaction) {
+                          return (
+                            <span
+                              title={`Compacted ~${msg.autoCompaction.beforeTokens.toLocaleString()} → ~${msg.autoCompaction.afterTokens.toLocaleString()}`}
+                              className="text-zinc-400 truncate"
+                            >
+                              compacted
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0 ml-auto">
+                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                       {msg.timestamp && (
-                        <span className="text-[10px] text-zinc-600 font-mono">{msg.timestamp}</span>
+                        <span className="text-[10.5px] text-zinc-600 font-mono">{msg.timestamp}</span>
                       )}
                       {/* Copy Button */}
                       <button
@@ -1457,97 +1404,20 @@ export function ChatScreen({
 
             {/* INLINE APPROVAL CARDS */}
             {msg.isCommandApproval && (
-              <div className="mt-2 w-full bg-white/[0.035] backdrop-blur-md border border-white/[0.1] p-3 rounded-xl space-y-2.5 select-none shadow-[0_4px_16px_rgba(0,0,0,0.2)]">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-zinc-100 min-w-0">
-                    <TerminalCommandIcon status="running" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
-                    <span className="text-xs font-medium text-zinc-100">Run command</span>
-                  </div>
-                  <span className="text-[10.5px] text-zinc-400 shrink-0">Requires approval</span>
-                </div>
-
-                <div className="bg-white/[0.03] px-2.5 py-2 rounded-lg border border-white/[0.07] font-mono text-[11.5px] leading-relaxed text-zinc-100 select-all whitespace-pre-wrap break-all max-h-36 overflow-y-auto scrollbar-thin">
-                  <span className="text-[#38bdf8] font-semibold select-none mr-1.5">$</span>
-                  {msg.commandToApprove}
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    aria-label="Reject command execution"
-                    onClick={() => handleApproveCommand(msg.approvalId!, false)}
-                    className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
-                  >
-                    Reject
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Approve command execution"
-                    onClick={() => handleApproveCommand(msg.approvalId!, true)}
-                    className="px-3.5 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white hover:bg-zinc-200 text-zinc-950 shadow-sm transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="20 6 9 17 4 12"></polyline>
-                    </svg>
-                    Approve
-                  </button>
-                </div>
-              </div>
+              <CommandApprovalCard
+                command={msg.commandToApprove || ''}
+                onDecision={(approved) => handleApproveCommand(msg.approvalId!, approved)}
+              />
             )}
 
             {msg.isFileApproval && (
-              <div className="mt-2 w-full bg-white/[0.035] backdrop-blur-md border border-white/[0.1] p-3 rounded-xl space-y-2.5 select-none shadow-[0_4px_16px_rgba(0,0,0,0.2)]">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-zinc-100 min-w-0">
-                    <CodeEditIcon status="running" className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
-                    <span className="text-xs font-medium text-zinc-100 capitalize">
-                      {msg.fileChangeType || 'Edit'} file
-                    </span>
-                  </div>
-                  <span className="text-[10.5px] text-zinc-400 shrink-0">Requires approval</span>
-                </div>
-
-                <div className="bg-white/[0.03] px-2.5 py-2 rounded-lg border border-white/[0.07] text-[11.5px] font-mono text-zinc-100 break-all">
-                  {msg.filePathToApprove}
-                </div>
-
-                {msg.fileDetailsToApprove && (
-                  <div className="text-[11px] text-zinc-300 leading-relaxed whitespace-pre-wrap break-words px-0.5">
-                    {msg.fileDetailsToApprove}
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => vscodeApi?.postMessage({ command: 'openSpeculativeDiff', filePath: msg.filePathToApprove })}
-                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[#38bdf8] hover:text-sky-300 hover:bg-white/[0.06] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    View diff
-                  </button>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label="Reject file edit"
-                      onClick={() => handleApproveFile(msg.approvalId!, false)}
-                      className="px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 hover:text-white border border-white/[0.08] transition-colors cursor-pointer"
-                    >
-                      Reject
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Approve file edit"
-                      onClick={() => handleApproveFile(msg.approvalId!, true)}
-                      className="px-3.5 py-1.5 rounded-lg text-[11.5px] font-semibold bg-white hover:bg-zinc-200 text-zinc-950 shadow-sm transition-colors inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="20 6 9 17 4 12"></polyline>
-                      </svg>
-                      Approve
-                    </button>
-                  </div>
-                </div>
-              </div>
+              <FileApprovalCard
+                changeType={msg.fileChangeType}
+                filePath={msg.filePathToApprove || ''}
+                details={msg.fileDetailsToApprove}
+                onViewDiff={() => vscodeApi?.postMessage({ command: 'openSpeculativeDiff', filePath: msg.filePathToApprove })}
+                onDecision={(approved) => handleApproveFile(msg.approvalId!, approved)}
+              />
             )}
 
             {msg.isPlanReview && (
@@ -1591,9 +1461,46 @@ export function ChatScreen({
               </div>
             )}
 
+            {msg.isUserQuestion && msg.userQuestionPrompt && (
+              <UserQuestionCard
+                prompt={msg.userQuestionPrompt}
+                status={msg.userQuestionStatus}
+                resolvedAnswers={msg.userQuestionAnswers}
+                onSubmit={(qId, answers) => onSubmitUserQuestion?.(qId, answers)}
+                onDismiss={(qId) => onDismissUserQuestion?.(qId)}
+              />
+            )}
+
           </div>
           );
-        })}
+          };
+
+          const turnGroups = groupMessagesIntoTurns(messages);
+          return turnGroups.map((group) => {
+            if (group.kind === 'marker') {
+              return renderMessageItem(group.msg, group.idx);
+            }
+            if (group.kind === 'orphan') {
+              return (
+                <div key={group.key} className="space-y-4">
+                  {group.items.map((item) => renderMessageItem(item.msg, item.idx))}
+                </div>
+              );
+            }
+            return (
+              <div key={group.key} className="relative space-y-3">
+                <StickyTurnHeader
+                  promptContent={renderUserPromptContent(group.user.msg)}
+                />
+                {group.following.length > 0 && (
+                  <div className="space-y-4 pb-2">
+                    {group.following.map((item) => renderMessageItem(item.msg, item.idx))}
+                  </div>
+                )}
+              </div>
+            );
+          });
+        })()}
 
 
 
@@ -1810,6 +1717,24 @@ export function ChatScreen({
           </div>
         )}
 
+        {taskChecklist && taskChecklist.tasks.length > 0 && (
+          <TaskChecklistBar
+            tasks={taskChecklist.tasks}
+            taskFilePath={taskChecklist.taskFilePath}
+            variant={queuedMessages.length > 0 ? 'compact' : 'composer'}
+            onOpenTaskFile={() =>
+              vscodeApi?.postMessage({ command: 'openTaskFile', filePath: taskChecklist.taskFilePath })
+            }
+          />
+        )}
+
+        <QueuedMessagesBar
+          queuedMessages={queuedMessages}
+          onEdit={(id, newText) => onEditQueuedMessage?.(id, newText)}
+          onRemove={(id) => onRemoveQueuedMessage?.(id)}
+          onClearAll={() => onClearQueuedMessages?.()}
+        />
+
         <TextareaAutosize
           ref={textareaRef}
           aria-label="Chat input"
@@ -1931,7 +1856,7 @@ export function ChatScreen({
           onCut={(e) => e.stopPropagation()}
           placeholder={
             isAgentThinking
-              ? "Astrolabe is thinking & analyzing..."
+              ? "Astrolabe is working — type to queue a follow-up (Enter)..."
               : "Ask Astrolabe anything, or command it to build & edit code..."
           }
           className="w-full bg-transparent p-2 resize-none text-sm font-sans leading-relaxed text-zinc-100 placeholder:text-zinc-400 !outline-none !ring-0 !border-none focus:!outline-none focus:!ring-0 focus:!border-none scrollbar-thin shadow-none select-text cursor-text"
@@ -2281,25 +2206,39 @@ export function ChatScreen({
 
           </div>
 
-          {/* Submit / Stop Button */}
+          {/* Submit / Queue / Stop Button */}
           {isAgentThinking ? (
-            <button
-              onClick={() => {
-                if (stopClicks === 0) {
-                  setStopClicks(1);
-                } else {
-                  setStopClicks(0);
-                  if (vscodeApi) vscodeApi.postMessage({ command: 'cancelAgent' });
-                }
-              }}
-              className={`w-8 h-8 flex items-center justify-center shrink-0 transition-all rounded-full ${stopClicks === 1
-                ? 'bg-amber-500 hover:bg-amber-600 text-black animate-pulse shadow-[0_0_15px_rgba(245,158,11,0.5)]'
-                : 'bg-red-600 hover:bg-red-500 text-white'
-                }`}
-              title={stopClicks === 1 ? 'Confirm Stop' : 'Stop Agent'}
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12"></rect></svg>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {(Boolean(inputValue.trim()) || (attachedImages && attachedImages.length > 0) || selectedContextFiles.length > 0 || selectedSkills.length > 0) && (
+                <button
+                  type="button"
+                  aria-label="Queue follow-up message"
+                  onClick={() => handleSendMessage()}
+                  className="h-8 px-2.5 flex items-center gap-1 shrink-0 rounded-full transition-all bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[11px] font-medium cursor-pointer"
+                  title="Queue message for next turn (Enter)"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+                  <span>Queue</span>
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  if (stopClicks === 0) {
+                    setStopClicks(1);
+                  } else {
+                    setStopClicks(0);
+                    if (vscodeApi) vscodeApi.postMessage({ command: 'cancelAgent' });
+                  }
+                }}
+                className={`w-8 h-8 flex items-center justify-center shrink-0 transition-all rounded-full ${stopClicks === 1
+                  ? 'bg-amber-500 hover:bg-amber-600 text-black animate-pulse shadow-[0_0_15px_rgba(245,158,11,0.5)]'
+                  : 'bg-red-600 hover:bg-red-500 text-white'
+                  }`}
+                title={stopClicks === 1 ? 'Confirm Stop' : 'Stop Agent'}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12"></rect></svg>
+              </button>
+            </div>
           ) : (
             <button
               aria-label="Submit message"

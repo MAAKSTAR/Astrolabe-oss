@@ -611,7 +611,7 @@ export const LocalModelsView: React.FC<LocalModelsViewProps> = ({
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Planned Moves ({organizeMoves.length})
                   </div>
-                  <div className="divide-y divide-white/5 border border-white/10 rounded-xl bg-zinc-950/60 overflow-hidden">
+                  <div className="divide-y divide-white/[0.06] border border-white/[0.08] rounded-lg bg-white/[0.03] overflow-hidden">
                     {organizeMoves.map((mv, idx) => (
                       <div key={mv.id || idx} className="px-3 py-2 text-xs font-mono space-y-0.5">
                         <div className="text-zinc-400 truncate" title={mv.from}>

@@ -186,4 +186,49 @@ describe('modelPreferencesClient', () => {
       reasoningEffort: 'low',
     });
   });
+
+  it('serializes mmprojPath for load (mmproj_path) and preference save (mmprojPath)', () => {
+    const state = {
+      ...baseState,
+      mmprojPath: '/models/components/mmproj/mmproj-Qwen4-35B-A3B-BF16.gguf',
+    };
+    const loadPayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, state, {
+      includeTarget: true,
+    });
+    expect(loadPayload.mmproj_path).toBe('/models/components/mmproj/mmproj-Qwen4-35B-A3B-BF16.gguf');
+
+    const savePayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, state, {
+      includeTarget: false,
+    });
+    expect(savePayload.mmprojPath).toBe('/models/components/mmproj/mmproj-Qwen4-35B-A3B-BF16.gguf');
+  });
+
+  it('serializes draft-dflash2 and specDraftModel across load and preference save', () => {
+    const state = {
+      ...baseState,
+      speculativeType: 'draft-dflash2',
+      specDraftModel: '/models/components/draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf',
+      specDraftNMax: 8,
+      specDraftNMin: 1,
+    };
+    const loadPayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, state, {
+      includeTarget: true,
+    });
+    expect(loadPayload).toMatchObject({
+      speculative_type: 'draft-dflash2',
+      spec_draft_model: '/models/components/draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf',
+      spec_draft_n_max: 8,
+      spec_draft_n_min: 1,
+    });
+
+    const savePayload = buildModelTuningRequest({ modelFamily: 'text_llm' }, state, {
+      includeTarget: false,
+    });
+    expect(savePayload).toMatchObject({
+      speculativeType: 'draft-dflash2',
+      specDraftModel: '/models/components/draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf',
+      specDraftNMax: 8,
+      specDraftNMin: 1,
+    });
+  });
 });

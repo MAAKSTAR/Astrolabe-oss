@@ -10,12 +10,36 @@ import {
   normalizeWorkspaceAgentPath,
   resolveSafeWorkspacePath,
 } from './workspacePath';
+import {
+  type GrepMatch,
+  fallbackNodeGrepSearch,
+  runRipgrepSearch,
+} from './grepSearchHelper';
+import {
+  type MultiReadFilesInput,
+  type MultiReadOptions,
+  type MultiReplaceChunkInput,
+  type MultiReplaceFilesInput,
+  executeMultiReadFiles,
+  executeMultiReplaceFiles,
+} from './MultiFileTools';
+import { buildEditFailureSnippet } from './editFailureContext';
 
 export interface FileSystemToolsInterface {
   listDir(relativePath: string): Promise<string>;
   viewFile(relativePath: string, startLine?: number, endLine?: number): Promise<string>;
+  multiReadFiles(
+    input: MultiReadFilesInput,
+    options?: MultiReadOptions & { onFileRead?: (relativePath: string, startLine: number, endLine: number) => void | Promise<void> },
+  ): Promise<string>;
   replaceFileContent(relativePath: string, targetContent: string, replacementContent: string): Promise<string>;
   multiReplaceFileContent(relativePath: string, startLine: number, endLine: number, replacementContent: string): Promise<string>;
+  multiReplaceFileContent(relativePath: string, chunks: MultiReplaceChunkInput[]): Promise<string>;
+  multiReplaceFileContentChunks(relativePath: string, chunks: MultiReplaceChunkInput[]): Promise<string>;
+  multiReplaceFiles(
+    edits: MultiReplaceFilesInput,
+    options?: { onFileEdited?: (relativePath: string, startLine: number, endLine: number) => void | Promise<void> },
+  ): Promise<string>;
   createFile(relativePath: string, content: string): Promise<string>;
   deleteFile(relativePath: string): Promise<string>;
   grepSearch(query: string, includePattern?: string): Promise<string>;
@@ -86,6 +110,8 @@ export class FileSystemTools implements FileSystemToolsInterface {
       this.fsWatcher.dispose();
       this.fsWatcher = null;
     }
+    this.fileHashes.clear();
+    this.dirHashes.clear();
   }
 
   /**
@@ -432,8 +458,14 @@ export class FileSystemTools implements FileSystemToolsInterface {
    */
   public async viewFile(relativePath: string, startLine?: number, endLine?: number): Promise<string> {
     relativePath = this.normalizeAgentPath(relativePath);
+    if (!relativePath || relativePath === '.') {
+      return 'Error viewing file: Missing file path. Pass a file path inside the active workspace (or use listDir to inspect a directory).';
+    }
     try {
       const fullPath = this.resolveReadPath(relativePath);
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory()) {
+        return `Error viewing file: "${relativePath}" is a directory. Use listDir instead.`;
+      }
       const uri = vscode.Uri.file(fullPath);
       const contentBuffer = await vscode.workspace.fs.readFile(uri);
       const content = new TextDecoder('utf-8').decode(contentBuffer);
@@ -461,11 +493,91 @@ export class FileSystemTools implements FileSystemToolsInterface {
   }
 
   /**
-   * Apply a robust line-range replacement to a file.
+   * Read multiple workspace files (with optional per-file line ranges) in one batch.
+   */
+  public async multiReadFiles(
+    input: MultiReadFilesInput,
+    options?: MultiReadOptions & { onFileRead?: (relativePath: string, startLine: number, endLine: number) => void | Promise<void> },
+  ): Promise<string> {
+    return executeMultiReadFiles(
+      {
+        workspaceRoot: this.workspaceRoot,
+        resolveReadPath: (rel) => this.resolveReadPath(rel),
+        readFile: async (fullPath) => {
+          const contentBuffer = await vscode.workspace.fs.readFile(vscode.Uri.file(fullPath));
+          return new TextDecoder('utf-8').decode(contentBuffer);
+        },
+        onFileRead: options?.onFileRead,
+        maxLinesPerFile: options?.maxLinesPerFile,
+        maxBytesPerFile: options?.maxBytesPerFile,
+      },
+      input,
+      options,
+    );
+  }
+
+  /**
+   * Apply batched multi-file and multi-chunk edits atomically per target file.
+   */
+  public async multiReplaceFiles(
+    edits: MultiReplaceFilesInput,
+    options?: { onFileEdited?: (relativePath: string, startLine: number, endLine: number) => void | Promise<void> },
+  ): Promise<string> {
+    return executeMultiReplaceFiles(
+      {
+        workspaceRoot: this.workspaceRoot,
+        resolveReadPath: (rel) => this.resolveReadPath(rel),
+        resolveWritePath: (rel) => this.resolveWritePath(rel),
+        ensureShadowFile: (rel) => this.ensureShadowFile(rel),
+        readFile: async (fullPath) => {
+          const contentBuffer = await vscode.workspace.fs.readFile(vscode.Uri.file(fullPath));
+          return new TextDecoder('utf-8').decode(contentBuffer);
+        },
+        writeFile: async (fullPath, updatedContent) => {
+          await vscode.workspace.fs.writeFile(vscode.Uri.file(fullPath), new TextEncoder().encode(updatedContent));
+        },
+        modifiedFiles: this.modifiedFiles,
+        diagnosticsService: this.diagnosticsService,
+        onFileEdited: options?.onFileEdited,
+      },
+      edits,
+    );
+  }
+
+  /**
+   * Apply multiple non-adjacent replacement chunks within a single file.
+   */
+  public async multiReplaceFileContentChunks(
+    relativePath: string,
+    chunks: MultiReplaceChunkInput[],
+    options?: { onFileEdited?: (relativePath: string, startLine: number, endLine: number) => void | Promise<void> },
+  ): Promise<string> {
+    return this.multiReplaceFiles({ relativePath, chunks }, options);
+  }
+
+  /**
+   * Apply a robust line-range replacement (or multi-chunk array) to a file.
    * Uses Copy-on-Write: lazily copies the file into shadow before writing.
    */
-  public async multiReplaceFileContent(relativePath: string, startLine: number, endLine: number, replacementContent: string): Promise<string> {
+  public multiReplaceFileContent(relativePath: string, startLine: number, endLine: number, replacementContent: string): Promise<string>;
+  public multiReplaceFileContent(relativePath: string, chunks: MultiReplaceChunkInput[]): Promise<string>;
+  public async multiReplaceFileContent(
+    relativePath: string,
+    startLineOrChunks: number | MultiReplaceChunkInput[],
+    endLine: number = 1,
+    replacementContent: string = '',
+  ): Promise<string> {
+    if (Array.isArray(startLineOrChunks)) {
+      return this.multiReplaceFileContentChunks(relativePath, startLineOrChunks);
+    }
+    if (typeof startLineOrChunks === 'object' && startLineOrChunks !== null) {
+      return this.multiReplaceFiles({ relativePath, ...(startLineOrChunks as Record<string, unknown>) });
+    }
+    const startLine = startLineOrChunks;
     relativePath = this.normalizeAgentPath(relativePath);
+    if (!relativePath || relativePath === '.') {
+      return 'Error modifying file: Missing file path. Provide a file path inside the active workspace (e.g. "src/index.ts").';
+    }
     try {
       // CoW: ensure file exists in shadow before modifying
       await this.ensureShadowFile(relativePath);
@@ -480,7 +592,12 @@ export class FileSystemTools implements FileSystemToolsInterface {
       const end = Math.min(lines.length, endLine);
 
       if (start > end || start >= lines.length) {
-        return `Error: Invalid line range specified (${startLine} - ${endLine}). File only has ${lines.length} lines.`;
+        const ctx = buildEditFailureSnippet(lines, {
+          relativePath,
+          startLine: Math.max(1, Math.min(lines.length, startLine || lines.length)),
+          endLine: lines.length,
+        });
+        return `Error: Invalid line range specified (${startLine} - ${endLine}). File only has ${lines.length} lines.${ctx}`;
       }
 
       lines.splice(start, end - start, replacementContent);
@@ -493,7 +610,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
       if (this.diagnosticsService && (relativePath.endsWith('.ts') || relativePath.endsWith('.tsx') || relativePath.endsWith('.js') || relativePath.endsWith('.jsx'))) {
         diagInfo = this.diagnosticsService.getDiagnosticsForFile(relativePath);
       }
-      return `Successfully modified lines ${startLine}-${endLine} of file: "${relativePath}"` + diagInfo;
+      return `Successfully modified lines ${startLine}-${endLine} of file: "${relativePath}" (Showing lines ${startLine} to ${Math.max(startLine, startLine + replacementContent.split('\n').length - 1)})` + diagInfo;
     } catch (error: any) {
       return `Error modifying file: ${error.message}`;
     }
@@ -515,12 +632,30 @@ export class FileSystemTools implements FileSystemToolsInterface {
       const content = new TextDecoder('utf-8').decode(contentBuffer);
 
       if (!content.includes(targetContent)) {
-        return `Error: Target content was not found in the file. Exact match required including whitespace/newlines.`;
+        const ctx = buildEditFailureSnippet(content.split('\n'), {
+          relativePath,
+          searchText: targetContent,
+        });
+        return `Error: Target content was not found in the file. Exact match required including whitespace/newlines.${ctx}`;
       }
 
       const occurrences = content.split(targetContent).length - 1;
       if (occurrences > 1) {
-        return `Error: Target content is not unique. Found ${occurrences} occurrences in the file. Please specify a unique block or line range.`;
+        const lines = content.split('\n');
+        const duplicateStarts1: number[] = [];
+        let scanIdx = 0;
+        while (duplicateStarts1.length < 6) {
+          const hit = content.indexOf(targetContent, scanIdx);
+          if (hit === -1) break;
+          duplicateStarts1.push(content.slice(0, hit).split('\n').length);
+          scanIdx = hit + Math.max(1, targetContent.length);
+        }
+        const ctx = buildEditFailureSnippet(lines, {
+          relativePath,
+          searchText: targetContent,
+          duplicateStarts1,
+        });
+        return `Error: Target content is not unique. Found ${occurrences} occurrences in the file. Please specify a unique block or line range.${ctx}`;
       }
 
       const updatedContent = content.replace(targetContent, replacementContent);
@@ -540,6 +675,9 @@ export class FileSystemTools implements FileSystemToolsInterface {
    */
   public async applyPatch(relativePath: string, searchBlock: string, replaceBlock: string): Promise<string> {
     relativePath = this.normalizeAgentPath(relativePath);
+    if (!relativePath || relativePath === '.') {
+      return 'Error applying patch: Missing file path. Provide a file path inside the active workspace (e.g. "src/index.ts").';
+    }
     if (!searchBlock || typeof searchBlock !== 'string') {
       return 'Error: searchBlock must be a non-empty string. Provide the exact text to replace.';
     }
@@ -568,6 +706,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
       let matchStartIndex = -1;
       let matchEndIndex = -1;
       let matchCount = 0;
+      const matchedStarts1: number[] = [];
 
       for (let i = 0; i <= fileLines.length - normalizedSearch.length; i++) {
         let isMatch = true;
@@ -587,6 +726,7 @@ export class FileSystemTools implements FileSystemToolsInterface {
 
         if (isMatch) {
           matchCount++;
+          matchedStarts1.push(i + 1);
           matchStartIndex = i;
           matchEndIndex = i + normalizedSearch.length - 1; // inclusive
         }
@@ -607,11 +747,20 @@ export class FileSystemTools implements FileSystemToolsInterface {
            }
            return `Successfully applied patch (exact fallback) to: "${relativePath}"` + diagInfo;
         }
-        return `Error: Could not locate the SEARCH block in the file. Ensure you provide enough unique context lines.`;
+        const ctx = buildEditFailureSnippet(fileLines, {
+          relativePath,
+          searchText: searchBlock,
+        });
+        return `Error: Could not locate the SEARCH block in the file. Ensure you provide enough unique context lines.${ctx}`;
       }
 
       if (matchCount > 1) {
-        return `Error: The SEARCH block is not unique. Found ${matchCount} matches. Please include more surrounding context in your SEARCH block.`;
+        const ctx = buildEditFailureSnippet(fileLines, {
+          relativePath,
+          searchText: searchBlock,
+          duplicateStarts1: matchedStarts1,
+        });
+        return `Error: The SEARCH block is not unique. Found ${matchCount} matches. Please include more surrounding context in your SEARCH block.${ctx}`;
       }
 
       // We have exactly 1 fuzzy match. Replace the lines.
@@ -628,7 +777,9 @@ export class FileSystemTools implements FileSystemToolsInterface {
       if (this.diagnosticsService && (relativePath.endsWith('.ts') || relativePath.endsWith('.tsx') || relativePath.endsWith('.js') || relativePath.endsWith('.jsx'))) {
         diagInfo = this.diagnosticsService.getDiagnosticsForFile(relativePath);
       }
-      return `Successfully applied patch to: "${relativePath}"` + diagInfo;
+      const patchStartLine = matchStartIndex + 1;
+      const patchEndLine = Math.max(patchStartLine, patchStartLine + replaceBlock.split('\n').length - 1);
+      return `Successfully applied patch to: "${relativePath}" (Showing lines ${patchStartLine} to ${patchEndLine})` + diagInfo;
     } catch (error: any) {
       return `Error applying patch: ${error.message}`;
     }
@@ -709,77 +860,33 @@ export class FileSystemTools implements FileSystemToolsInterface {
       if (!this.workspaceRoot) {
         return 'Error: No open workspace folder found. There is currently no open project folder in Astrolabe. Please tell the user to open a workspace folder using "Open Folder" (or File > Open Folder). Coding and file-modifying tools are disabled until a folder is open.';
       }
+      if (!query || !String(query).trim()) {
+        return 'Error: Search query cannot be empty.';
+      }
 
-      const results: Array<{ file: string; line: number; content: string }> = [];
+      let results: GrepMatch[] = [];
 
-      // Try native ripgrep first (bundled with VS Code)
+      // Try bundled native ripgrep first (respecting includePattern & exit status 1 = zero matches)
       try {
-        const { execFileSync } = require('child_process');
-        const rgPath = 'rg';
-        const rgArgs = [
-          '--json',
-          '--max-count', '50',
-          '--ignore-case',
-          '--glob', '!node_modules',
-          '--glob', '!.git',
-          '--glob', '!dist',
-          '--glob', '!out',
-          '--glob', '!.exovon-shadow',
+        results = runRipgrepSearch({
           query,
-          this.workspaceRoot
-        ];
-
-        const output = execFileSync(rgPath, rgArgs, {
-          timeout: 10000,
-          maxBuffer: 1024 * 256,
-          encoding: 'utf-8'
+          workspaceRoot: this.workspaceRoot,
+          includePattern,
+          appRoot: vscode.env.appRoot,
+          maxResults: 50,
         });
-
-        for (const line of output.split('\n')) {
-          if (!line.trim()) { continue; }
-          try {
-            const parsed = JSON.parse(line);
-            if (parsed.type === 'match' && parsed.data) {
-              const filePath = path.relative(this.workspaceRoot, parsed.data.path.text);
-              results.push({
-                file: filePath,
-                line: parsed.data.line_number,
-                content: parsed.data.lines.text.trim()
-              });
-            }
-          } catch (_e) {
-            // Skip malformed JSON lines
-          }
-          if (results.length >= 50) { break; }
-        }
       } catch (_rgError) {
-        // Ripgrep not available — fallback to manual file search (slower but always works)
-        const excludePattern = '{**/node_modules/**,**/dist/**,**/.git/**,**/out/**,**/.exovon-shadow/**}';
-        const resolvedPattern = normalizeSearchIncludePattern(includePattern, this.workspaceRoot);
-        const files = await vscode.workspace.findFiles(resolvedPattern, excludePattern, 500);
-
-        for (const file of files) {
-          const relativeFile = path.relative(this.workspaceRoot, file.fsPath);
-          const contentBuffer = await vscode.workspace.fs.readFile(file);
-          const content = new TextDecoder('utf-8').decode(contentBuffer);
-          const lines = content.split('\n');
-
-          for (let i = 0; i < lines.length; i++) {
-            if (lines[i].toLowerCase().includes(query.toLowerCase())) {
-              results.push({
-                file: relativeFile,
-                line: i + 1,
-                content: lines[i].trim()
-              });
-            }
-          }
-
-          if (results.length >= 50) { break; }
-        }
+        // Ripgrep unavailable or failed — fallback to fast Node recursive workspace scan
+        results = fallbackNodeGrepSearch({
+          query,
+          workspaceRoot: this.workspaceRoot,
+          includePattern,
+          maxResults: 50,
+        });
       }
 
       if (results.length === 0) {
-        return `No matches found for query: "${query}"`;
+        return `No matches found for query: "${query}" (includePattern="${includePattern}")`;
       }
 
       return JSON.stringify(results.slice(0, 50), null, 2);
@@ -793,8 +900,14 @@ export class FileSystemTools implements FileSystemToolsInterface {
    */
   public async createFile(relativePath: string, content: string): Promise<string> {
     relativePath = this.normalizeAgentPath(relativePath);
+    if (!relativePath || relativePath === '.') {
+      return 'Error creating file: Missing file path. Provide a file path inside the active workspace (e.g. "index.html" or "src/app.ts").';
+    }
     try {
       const fullPath = this.resolveWritePath(relativePath);
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isDirectory()) {
+        return `Error creating file: "${relativePath}" is an existing directory. Specify a file path inside it (e.g. "${relativePath}/index.html").`;
+      }
       const dir = path.dirname(fullPath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -802,7 +915,8 @@ export class FileSystemTools implements FileSystemToolsInterface {
       const uri = vscode.Uri.file(fullPath);
       await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(content));
       this.createdFiles.add(relativePath);
-      return `Successfully created new file: "${relativePath}"`;
+      const totalCreatedLines = Math.max(1, String(content || '').split('\n').length);
+      return `Successfully created new file: "${relativePath}" (Showing lines 1 to ${totalCreatedLines})`;
     } catch (error: any) {
       return `Error creating file: ${error.message}`;
     }
@@ -813,6 +927,9 @@ export class FileSystemTools implements FileSystemToolsInterface {
    */
   public async deleteFile(relativePath: string): Promise<string> {
     relativePath = this.normalizeAgentPath(relativePath);
+    if (!relativePath || relativePath === '.') {
+      return 'Error deleting file: Missing file path. Provide a file path inside the active workspace.';
+    }
     try {
       const fullPath = this.resolveWritePath(relativePath);
       const uri = vscode.Uri.file(fullPath);

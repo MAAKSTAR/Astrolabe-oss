@@ -1,3 +1,5 @@
+import { parseLenientJsonArgs } from './tools/toolArgUtils';
+
 export interface AccumulatedFunctionCall {
   id?: string;
   name: string;
@@ -100,14 +102,9 @@ export class ToolCallAccumulator {
     if (!entry.name) {
       return null;
     }
-    let parsedArgs: Record<string, any> = {};
-    if (entry.arguments.trim()) {
-      try {
-        parsedArgs = JSON.parse(entry.arguments);
-      } catch {
-        parsedArgs = {};
-      }
-    }
+    const parsedArgs = entry.arguments.trim()
+      ? parseLenientJsonArgs(entry.arguments)
+      : {};
     return {
       ...(entry.id ? { id: entry.id } : {}),
       name: entry.name,

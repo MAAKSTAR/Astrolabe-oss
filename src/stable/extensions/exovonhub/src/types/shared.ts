@@ -26,6 +26,7 @@ export interface IBrainCoordinator {
   loadChatThread(threadId: string): any[];
   impactAnalysis(entityName: string): Promise<any[]>;
   smartSearch(userQuery: string): Promise<any[]>;
+  checkpointAndTrimMemory?(): boolean;
 }
 
 export interface IAgentOrchestrator {

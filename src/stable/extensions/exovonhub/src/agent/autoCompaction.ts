@@ -214,7 +214,8 @@ function stripThoughtBlocks(text: string): string {
 
 export function serializeCanonicalMessagesForSummary(messages: any[], maxChars: number): string {
   const blocks: string[] = [];
-  const perToolLimit = Math.max(350, Math.min(1800, Math.floor(maxChars / Math.max(4, messages.length))));
+  const perToolLimit = Math.max(600, Math.min(4000, Math.floor(maxChars / Math.max(4, messages.length))));
+  const perTextLimit = Math.max(4000, Math.min(16000, Math.floor(maxChars * 0.35)));
 
   for (const msg of messages) {
     const role = msg?.role === 'model' ? 'ASSISTANT' : 'USER';
@@ -230,7 +231,11 @@ export function serializeCanonicalMessagesForSummary(messages: any[], maxChars: 
           role === 'ASSISTANT' ? stripThoughtBlocks(part.text) : part.text,
         );
         if (clean) {
-          segments.push(clean.length > 1600 ? `${clean.slice(0, 1200)}\n...[trimmed]...\n${clean.slice(-300)}` : clean);
+          segments.push(
+            clean.length > perTextLimit
+              ? `${clean.slice(0, Math.floor(perTextLimit * 0.7))}\n...[trimmed]...\n${clean.slice(-Math.floor(perTextLimit * 0.25))}`
+              : clean,
+          );
         }
       }
       if (part?.functionCall) {
@@ -350,7 +355,7 @@ export async function compactAgentMessagesIntelligently(
     parts: Array.isArray(m.parts) ? m.parts.map((p: any) => ({ ...p })) : [],
   }));
 
-  const maxTranscriptChars = Math.max(3000, Math.min(48000, Math.floor(params.maxContextTokens * 0.45 * 3.5)));
+  const maxTranscriptChars = Math.max(12000, Math.min(240000, Math.floor(params.maxContextTokens * 0.60 * 3.5)));
   const transcript = serializeCanonicalMessagesForSummary(olderMessages, maxTranscriptChars);
   let summaryText = '';
   let usedLlm = false;

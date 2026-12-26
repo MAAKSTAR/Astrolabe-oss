@@ -378,3 +378,63 @@ export function getModelSpecGrid(
     { label: 'License', value: licenseValue }
   ];
 }
+
+export interface CompanionMmprojSelection {
+  filename: string;
+  rawFilename: string;
+  directUrl: string;
+  sizeBytes: number;
+}
+
+/**
+ * Picks the best companion vision projector (`mmproj-*.gguf`) from a Hugging Face
+ * repository when downloading a primary LLM weight, scoping generic filenames
+ * like `mmproj-BF16.gguf` with the repository stem so models don't overwrite each other.
+ */
+export function pickCompanionMmprojSibling(
+  modelId: string,
+  selectedFilename: string,
+  siblings?: HfModelDetails['siblings'],
+): CompanionMmprojSelection | null {
+  const lowerSel = (selectedFilename || '').toLowerCase();
+  if (
+    !lowerSel ||
+    lowerSel.includes('mmproj') ||
+    lowerSel.endsWith('.gguf_file') ||
+    /(?:^|\/)mtp[-_/]/i.test(lowerSel)
+  ) {
+    return null;
+  }
+
+  const mmCandidates = (siblings || []).filter((s) => {
+    const fn = (s.rfilename || '').toLowerCase();
+    return fn.endsWith('.gguf') && fn.includes('mmproj');
+  });
+  if (mmCandidates.length === 0) return null;
+
+  const scorePrec = (fn: string) => {
+    const l = fn.toLowerCase();
+    if (l.includes('bf16')) return 40;
+    if (l.includes('f16')) return 30;
+    if (l.includes('q8')) return 20;
+    if (l.includes('f32')) return 10;
+    return 5;
+  };
+  mmCandidates.sort((a, b) => scorePrec(b.rfilename) - scorePrec(a.rfilename));
+  const chosen = mmCandidates[0];
+  const baseName = chosen.rfilename.split('/').pop() || chosen.rfilename;
+
+  const repoName = (modelId.split('/').pop() || '').replace(/-GGUF$/i, '').trim();
+  const isGenericMmproj = /^mmproj[-_.](bf16|f16|f32|q8_0|q4_0)\.gguf$/i.test(baseName);
+  const scopedFilename =
+    isGenericMmproj && repoName
+      ? baseName.replace(/^mmproj[-_.]/i, `mmproj-${repoName}-`)
+      : baseName;
+
+  return {
+    filename: scopedFilename,
+    rawFilename: chosen.rfilename,
+    directUrl: `https://huggingface.co/${modelId}/resolve/main/${chosen.rfilename}`,
+    sizeBytes: chosen.lfs?.size || chosen.size || 0,
+  };
+}

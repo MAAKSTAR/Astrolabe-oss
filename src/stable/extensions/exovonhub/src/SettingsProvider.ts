@@ -128,6 +128,16 @@ export class SettingsProvider {
               localLlmModelName: config.get<string>('localLlmModelName') || '',
               inlineGhostModel: config.get<string>('inlineGhostModel') || '',
               enableGhostText: config.get<boolean>('enableGhostText', true),
+              autonomousMode: config.get<boolean>('autonomousMode', false),
+              enableSubAgents: config.get<boolean>('enableSubAgents', true),
+              maxSubAgents: config.get<number>('maxSubAgents', 2),
+              systemConstitution: config.get<string>('systemConstitution', ''),
+              taskCompletionSounds: config.get<boolean>('taskCompletionSounds', true),
+              desktopNotifications: config.get<boolean>('desktopNotifications', false),
+              verboseThinkingLogs: config.get<boolean>('verboseThinkingLogs', true),
+              chatTheme: config.get<string>('chatTheme', 'glass'),
+              codeBlockFontSize: config.get<number>('codeBlockFontSize', 13),
+              microAnimations: config.get<boolean>('microAnimations', true),
               localModelSystemPrompt: config.get<string>('localModelSystemPrompt') || DEFAULT_LOCAL_SYSTEM_PROMPT,
               huggingFaceToken: config.get<string>('huggingFaceToken') || '',
               useHfMirror: config.get<boolean>('useHfMirror', false),
@@ -741,6 +751,87 @@ export class SettingsProvider {
               localModelSystemPrompt: data.prompt 
             });
             vscode.window.showInformationMessage('Local Agent System Instruction saved.');
+            break;
+          }
+          case 'updateAutonomousMode': {
+            const enabled = Boolean(data.value);
+            const config = vscode.workspace.getConfiguration('exovonhub');
+            await config.update('autonomousMode', enabled, vscode.ConfigurationTarget.Global);
+            this._panel.webview.postMessage({
+              type: 'autonomousModeUpdated',
+              value: enabled,
+            });
+            vscode.window.showInformationMessage(
+              `Exovon Command Policy: ${enabled ? 'Safe Auto (runs non-sensitive commands automatically; blocks destructive ones)' : 'Ask Permission for Terminal Commands'}`
+            );
+            break;
+          }
+          case 'updateSubAgentSettings': {
+            const config = vscode.workspace.getConfiguration('exovonhub');
+            if (typeof data.enabled === 'boolean') {
+              await config.update('enableSubAgents', data.enabled, vscode.ConfigurationTarget.Global);
+            }
+            if (typeof data.maxSubAgents === 'number' && Number.isFinite(data.maxSubAgents)) {
+              const clamped = Math.max(0, Math.min(8, Math.round(data.maxSubAgents)));
+              await config.update('maxSubAgents', clamped, vscode.ConfigurationTarget.Global);
+            }
+            const enableSubAgents = config.get<boolean>('enableSubAgents', true);
+            const maxSubAgents = config.get<number>('maxSubAgents', 2);
+            this._panel.webview.postMessage({
+              type: 'subAgentSettingsUpdated',
+              enableSubAgents,
+              maxSubAgents,
+            });
+            break;
+          }
+          case 'updateSystemConstitution': {
+            const config = vscode.workspace.getConfiguration('exovonhub');
+            const text = typeof data.text === 'string' ? data.text : '';
+            await config.update('systemConstitution', text, vscode.ConfigurationTarget.Global);
+            this._panel.webview.postMessage({
+              type: 'systemConstitutionUpdated',
+              text,
+            });
+            vscode.window.showInformationMessage('System Constitution saved.');
+            break;
+          }
+          case 'updateNotificationSettings': {
+            const config = vscode.workspace.getConfiguration('exovonhub');
+            if (typeof data.taskCompletionSounds === 'boolean') {
+              await config.update('taskCompletionSounds', data.taskCompletionSounds, vscode.ConfigurationTarget.Global);
+            }
+            if (typeof data.desktopNotifications === 'boolean') {
+              await config.update('desktopNotifications', data.desktopNotifications, vscode.ConfigurationTarget.Global);
+            }
+            if (typeof data.verboseThinkingLogs === 'boolean') {
+              await config.update('verboseThinkingLogs', data.verboseThinkingLogs, vscode.ConfigurationTarget.Global);
+            }
+            this._panel.webview.postMessage({
+              type: 'notificationSettingsUpdated',
+              taskCompletionSounds: config.get<boolean>('taskCompletionSounds', true),
+              desktopNotifications: config.get<boolean>('desktopNotifications', false),
+              verboseThinkingLogs: config.get<boolean>('verboseThinkingLogs', true),
+            });
+            break;
+          }
+          case 'updateAppearanceSettings': {
+            const config = vscode.workspace.getConfiguration('exovonhub');
+            if (data.chatTheme === 'glass' || data.chatTheme === 'obsidian' || data.chatTheme === 'native') {
+              await config.update('chatTheme', data.chatTheme, vscode.ConfigurationTarget.Global);
+            }
+            if (typeof data.codeBlockFontSize === 'number' && Number.isFinite(data.codeBlockFontSize)) {
+              const clamped = Math.max(10, Math.min(18, Math.round(data.codeBlockFontSize)));
+              await config.update('codeBlockFontSize', clamped, vscode.ConfigurationTarget.Global);
+            }
+            if (typeof data.microAnimations === 'boolean') {
+              await config.update('microAnimations', data.microAnimations, vscode.ConfigurationTarget.Global);
+            }
+            this._panel.webview.postMessage({
+              type: 'appearanceSettingsUpdated',
+              chatTheme: config.get<string>('chatTheme', 'glass'),
+              codeBlockFontSize: config.get<number>('codeBlockFontSize', 13),
+              microAnimations: config.get<boolean>('microAnimations', true),
+            });
             break;
           }
           case 'resetLocalModelSystemPrompt': {

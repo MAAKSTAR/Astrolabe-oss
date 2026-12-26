@@ -9,7 +9,13 @@
 use std::path::Path;
 
 const VALID_SPEC_TYPES: &[&str] = &[
+    "draft-simple",
+    "draft-eagle3",
     "draft-mtp",
+    "draft-dflash",
+    "draft-dspark",
+    "draft-dflash2",
+    "draft-lilicorr",
     "ngram-cache",
     "ngram-simple",
     "ngram-map-k",
@@ -37,12 +43,16 @@ pub struct LlamaLoadOptions {
     pub ple_path: Option<String>,
     pub override_tensor: Option<String>,
     pub speculative_type: Option<String>,
+    pub spec_draft_model: Option<String>,
+    pub spec_draft_n_gpu_layers: Option<i32>,
     pub spec_draft_n_max: Option<u32>,
     pub spec_draft_n_min: Option<u32>,
     pub lookup_cache_path: Option<String>,
     pub reasoning_mode: Option<String>,
     pub reasoning_effort: Option<String>,
     pub reasoning_budget: Option<i32>,
+    pub mmproj_path: Option<String>,
+    pub cache_ram_mib: Option<i32>,
 }
 
 /// Build the full `llama-server` CLI argument vector from `LlamaLoadOptions`.
@@ -112,9 +122,38 @@ pub fn build_llama_server_args(opts: &LlamaLoadOptions) -> Vec<String> {
     }
 
     append_ple_and_offload_args(opts, &mut args);
+    append_mmproj_args(opts, &mut args);
+    append_cache_args(opts, &mut args);
     append_speculative_args(opts, &mut args);
     append_reasoning_args(opts, &mut args);
     args
+}
+
+fn append_cache_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) {
+    // Cap llama-server host-RAM prompt-cache snapshots (upstream defaults to 8192 MiB)
+    // so RAM does not grow up to 8 GB over multi-turn sessions while keeping Slot 0 fast.
+    let cache_ram = opts.cache_ram_mib.unwrap_or(256);
+    args.push("-cram".to_string());
+    args.push(cache_ram.to_string());
+}
+
+fn append_mmproj_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) {
+    let Some(ref raw_mm) = opts.mmproj_path else {
+        return;
+    };
+    let trimmed = raw_mm.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return;
+    }
+    if Path::new(trimmed).is_file() {
+        args.push("--mmproj".to_string());
+        args.push(trimmed.to_string());
+    } else {
+        tracing::warn!("Ignoring --mmproj '{}': file does not exist", trimmed);
+    }
 }
 
 fn append_ple_and_offload_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) {
@@ -169,14 +208,41 @@ fn append_ple_and_offload_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) 
     }
 }
 
+fn infer_spec_type_from_draft_path(draft_path: &str) -> &'static str {
+    let lower = draft_path.to_ascii_lowercase();
+    if lower.contains("dflash2") {
+        "draft-dflash2"
+    } else if lower.contains("dflash") {
+        "draft-dflash"
+    } else if lower.contains("dspark") {
+        "draft-dspark"
+    } else if lower.contains("eagle3") {
+        "draft-eagle3"
+    } else {
+        "draft-simple"
+    }
+}
+
 fn append_speculative_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) {
-    let Some(ref raw_spec) = opts.speculative_type else {
+    let draft_path_valid = opts
+        .spec_draft_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .and_then(|p| if Path::new(p).is_file() { Some(p) } else {
+            tracing::warn!("Ignoring --spec-draft-model '{}': file does not exist", p);
+            None
+        });
+
+    let raw_spec = opts.speculative_type.as_deref().map(str::trim).unwrap_or("");
+    let spec = if !raw_spec.is_empty() && !raw_spec.eq_ignore_ascii_case("none") {
+        raw_spec.to_ascii_lowercase()
+    } else if let Some(dp) = draft_path_valid {
+        infer_spec_type_from_draft_path(dp).to_string()
+    } else {
         return;
     };
-    let spec = raw_spec.trim().to_ascii_lowercase();
-    if spec.is_empty() || spec == "none" {
-        return;
-    }
+
     if !VALID_SPEC_TYPES.contains(&spec.as_str()) {
         tracing::warn!("Ignoring unsupported speculative_type '{}'", raw_spec);
         return;
@@ -184,6 +250,16 @@ fn append_speculative_args(opts: &LlamaLoadOptions, args: &mut Vec<String>) {
 
     args.push("--spec-type".to_string());
     args.push(spec.clone());
+
+    if let Some(dp) = draft_path_valid {
+        args.push("--spec-draft-model".to_string());
+        args.push(dp.to_string());
+        let draft_ngl = opts
+            .spec_draft_n_gpu_layers
+            .unwrap_or(if opts.n_gpu_layers == 0 { 0 } else { 999 });
+        args.push("-ngld".to_string());
+        args.push(if draft_ngl < 0 { 999 } else { draft_ngl }.to_string());
+    }
 
     if let Some(n_max) = opts.spec_draft_n_max {
         args.push("--spec-draft-n-max".to_string());
@@ -341,5 +417,65 @@ mod tests {
         let auto_args = build_llama_server_args(&opts);
         assert!(!auto_args.iter().any(|a| a == "--reasoning"));
         assert!(!auto_args.iter().any(|a| a == "--reasoning-effort"));
+    }
+
+    #[test]
+    fn emits_mmproj_when_file_exists_and_skips_none_or_missing() {
+        let tmp = std::env::temp_dir().join(format!("exovon_mmproj_arg_test_{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"stub").unwrap();
+
+        let mut opts = base_opts();
+        opts.mmproj_path = Some(tmp.to_string_lossy().to_string());
+        let args = build_llama_server_args(&opts);
+        assert!(args.windows(2).any(|w| w == ["--mmproj", &tmp.to_string_lossy()]));
+
+        opts.mmproj_path = Some("none".into());
+        let off_args = build_llama_server_args(&opts);
+        assert!(!off_args.iter().any(|a| a == "--mmproj"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn caps_llama_server_prompt_cache_ram_by_default() {
+        let mut opts = base_opts();
+        let default_args = build_llama_server_args(&opts);
+        assert!(default_args.windows(2).any(|w| w == ["-cram", "256"]));
+
+        opts.cache_ram_mib = Some(1024);
+        let custom_args = build_llama_server_args(&opts);
+        assert!(custom_args.windows(2).any(|w| w == ["-cram", "1024"]));
+    }
+
+    #[test]
+    fn emits_dflash2_and_draft_model_args() {
+        let tmp_draft = std::env::temp_dir().join(format!(
+            "Qwen4-35B-A3B-DFlash2-Q8_0_{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_draft, b"stub").unwrap();
+
+        let mut opts = base_opts();
+        opts.speculative_type = Some("draft-dflash2".into());
+        opts.spec_draft_model = Some(tmp_draft.to_string_lossy().to_string());
+        opts.spec_draft_n_max = Some(8);
+        opts.spec_draft_n_min = Some(1);
+
+        let args = build_llama_server_args(&opts);
+        assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-dflash2"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--spec-draft-model", &tmp_draft.to_string_lossy()]));
+        assert!(args.windows(2).any(|w| w == ["-ngld", "999"]));
+        assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "8"]));
+
+        // Auto-infers draft-dflash2 when draft model contains dflash2 and speculative_type is omitted
+        opts.speculative_type = None;
+        let inferred_args = build_llama_server_args(&opts);
+        assert!(inferred_args
+            .windows(2)
+            .any(|w| w == ["--spec-type", "draft-dflash2"]));
+
+        let _ = std::fs::remove_file(&tmp_draft);
     }
 }

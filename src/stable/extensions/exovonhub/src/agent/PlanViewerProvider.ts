@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { AgentOrchestrator } from './AgentOrchestrator';
+import { resolveRightPaneViewColumn } from './editorBlockHighlight';
 
 export class PlanViewerProvider {
   public static readonly viewType = 'exovonhubPlanViewer';
@@ -15,22 +16,20 @@ export class PlanViewerProvider {
   private _activeOrchestrator?: AgentOrchestrator;
 
   public static createOrShow(context: vscode.ExtensionContext, planMarkdown: string, orchestrator?: AgentOrchestrator, title?: string) {
-    const column = vscode.window.activeTextEditor
-      ? vscode.window.activeTextEditor.viewColumn
-      : undefined;
+    const column = resolveRightPaneViewColumn();
 
     const resolvedTitle = title || PlanViewerProvider.extractTitle(planMarkdown);
 
     if (PlanViewerProvider.currentPanel) {
       PlanViewerProvider.currentPanel.updatePlan(planMarkdown, orchestrator, resolvedTitle);
-      PlanViewerProvider.currentPanel._panel.reveal(column);
+      PlanViewerProvider.currentPanel._panel.reveal(column, false);
       return;
     }
 
     const panel = vscode.window.createWebviewPanel(
       PlanViewerProvider.viewType,
       resolvedTitle,
-      column || vscode.ViewColumn.One,
+      column,
       {
         enableScripts: true,
         localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'webview-ui', 'dist')],

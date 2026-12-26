@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { partitionTimelineIntoBlocks, stripLeakedThoughtMarkup } from '../timelineBlocks';
+import {
+  partitionTimelineIntoBlocks,
+  stripLeakedThoughtMarkup,
+  stripThoughtWrapperMarkup,
+} from '../timelineBlocks';
 import type { TimelineEvent } from '../../types';
 
 describe('partitionTimelineIntoBlocks', () => {
@@ -50,5 +54,30 @@ describe('stripLeakedThoughtMarkup', () => {
     expect(stripLeakedThoughtMarkup('<thought I will create horse_desert.html')).toBe('');
     expect(stripLeakedThoughtMarkup('<|channel>thought\nPlan<channel|>  Ready!')).toBe('Ready!');
     expect(stripLeakedThoughtMarkup(' <thoughtful> world', false)).toBe(' <thoughtful> world');
+  });
+});
+
+describe('stripThoughtWrapperMarkup', () => {
+  it('preserves HTML, CSS, SVG, and script tags when thinking about code while stripping thought delimiters', () => {
+    const raw = [
+      '<thought>',
+      'Let me think about the structure:',
+      '```html',
+      '<!DOCTYPE html>',
+      '<html>',
+      '<head><style>body { color: cyan; }</style></head>',
+      '<body><div id="app"><svg><circle cx="10" cy="10" r="5" /></svg></div><script>console.log(1)</script></body>',
+      '</html>',
+      '```',
+      '</thought>',
+    ].join('\n');
+
+    const cleaned = stripThoughtWrapperMarkup(raw);
+    expect(cleaned).not.toContain('<thought>');
+    expect(cleaned).not.toContain('</thought>');
+    expect(cleaned).toContain('<!DOCTYPE html>');
+    expect(cleaned).toContain('<head><style>body { color: cyan; }</style></head>');
+    expect(cleaned).toContain('<div id="app"><svg><circle cx="10" cy="10" r="5" /></svg></div>');
+    expect(cleaned).toContain('<script>console.log(1)</script>');
   });
 });

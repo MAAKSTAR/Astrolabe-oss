@@ -63,7 +63,7 @@ export function CustomRuntimeForm({
   return (
     <form
       onSubmit={handleSubmit}
-      className="bg-[#18181b] border border-white/10 rounded-xl p-4 space-y-3.5"
+      className="bg-white/[0.03] border border-white/[0.08] rounded-md p-4 space-y-3.5"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-zinc-100">Add Custom Runtime</span>
@@ -77,10 +77,10 @@ export function CustomRuntimeForm({
               key={tab.id}
               type="button"
               onClick={() => setMode(tab.id)}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                 mode === tab.id
-                  ? 'bg-white text-zinc-950 font-semibold'
-                  : 'bg-[#141416] text-zinc-400 hover:text-zinc-200 border border-white/5'
+                  ? 'bg-white/[0.14] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]'
               }`}
             >
               {tab.label}
@@ -101,7 +101,7 @@ export function CustomRuntimeForm({
                 ? 'LM Studio / Remote vLLM'
                 : 'Custom llama.cpp Fork'
             }
-            className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+            className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
           />
         </div>
 
@@ -111,7 +111,7 @@ export function CustomRuntimeForm({
             <select
               value={backend}
               onChange={(e) => setBackend(e.target.value)}
-              className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-zinc-500 cursor-pointer"
+              className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-zinc-500 cursor-pointer"
             >
               <option value="auto">Auto-detect</option>
               <option value="cuda">NVIDIA CUDA</option>
@@ -133,7 +133,7 @@ export function CustomRuntimeForm({
               value={endpointUrl}
               onChange={(e) => setEndpointUrl(e.target.value)}
               placeholder="http://127.0.0.1:1234/v1"
-              className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+              className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
             />
           </div>
         )}
@@ -151,7 +151,7 @@ export function CustomRuntimeForm({
               value={downloadUrl}
               onChange={(e) => setDownloadUrl(e.target.value)}
               placeholder="https://github.com/owner/repo/releases/download/..."
-              className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+              className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
             />
           </div>
           <div>
@@ -163,7 +163,7 @@ export function CustomRuntimeForm({
               value={releaseTag}
               onChange={(e) => setReleaseTag(e.target.value)}
               placeholder="b5000"
-              className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+              className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
             />
           </div>
         </div>
@@ -180,7 +180,7 @@ export function CustomRuntimeForm({
             value={localPath}
             onChange={(e) => setLocalPath(e.target.value)}
             placeholder="/usr/local/bin/llama-server"
-            className="w-full bg-[#121214] border border-white/10 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+            className="w-full bg-white/[0.04] border border-white/[0.09] rounded-md px-3 py-1.5 text-xs font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
           />
         </div>
       )}

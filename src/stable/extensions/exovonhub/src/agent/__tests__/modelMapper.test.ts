@@ -62,5 +62,11 @@ describe('buildOpenAiPayload reasoning clamping', () => {
     });
     expect(bonsaiValidXHigh.reasoning_effort).toBe('xhigh');
     expect(bonsaiValidXHigh.chat_template_kwargs?.reasoning_effort).toBe('xhigh');
+    expect(bonsaiValidXHigh.cache_prompt).toBeUndefined();
+
+    const cachedLocal = buildOpenAiPayload('Qwen4-35B-A3B.gguf', [], [], {
+      cachePrompt: true,
+    });
+    expect(cachedLocal.cache_prompt).toBe(true);
   });
 });

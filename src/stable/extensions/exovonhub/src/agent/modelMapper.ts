@@ -14,6 +14,7 @@ export interface OpenAiPayloadCapabilities {
   supportsRepeatPenalty?: boolean;
   supports_repeat_penalty?: boolean;
   includeUsage?: boolean;
+  cachePrompt?: boolean;
   sampling?: OpenAiSamplingOptions;
   reasoning?: {
     mode?: 'auto' | 'on' | 'off';
@@ -47,6 +48,10 @@ export function buildOpenAiPayload(
 
   if (capabilities?.includeUsage) {
     payloadObj.stream_options = { include_usage: true };
+  }
+
+  if (capabilities?.cachePrompt) {
+    payloadObj.cache_prompt = true;
   }
 
   const sampling = capabilities?.sampling;

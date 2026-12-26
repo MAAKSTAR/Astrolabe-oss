@@ -9,6 +9,7 @@ import {
   discoverSkillsSnapshot,
   executeUseSkillTool,
   parseSkillMarkdown,
+  resolveBuiltinSkillsDir,
   scaffoldSkillFile,
 } from '../skillsRegistry';
 
@@ -109,5 +110,59 @@ Inspect every controller.`;
     expect(fs.existsSync(created.skillFilePath)).toBe(true);
     const content = fs.readFileSync(created.skillFilePath, 'utf8');
     expect(parseSkillMarkdown(content).frontmatter.name).toBe('my-custom-skill');
+  });
+
+  it('discovers bundled built-in skills and respects project & user precedence overrides', () => {
+    const builtinDir = resolveBuiltinSkillsDir();
+    expect(builtinDir).toBeTruthy();
+
+    const ws = makeTmp('exovon-builtin-ws-');
+    const home = makeTmp('exovon-builtin-home-');
+
+    const projOverrideDir = path.join(ws, '.exovon', 'skills', 'code-review-security');
+    fs.mkdirSync(projOverrideDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projOverrideDir, 'SKILL.md'),
+      '---\nname: code-review-security\ndescription: Project security override.\n---\nPROJECT_SECURITY_OVERRIDE',
+    );
+
+    const userOverrideDir = path.join(home, '.astrolabe', 'skills', 'systematic-debugging');
+    fs.mkdirSync(userOverrideDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(userOverrideDir, 'SKILL.md'),
+      '---\nname: systematic-debugging\ndescription: User debugging override.\n---\nUSER_DEBUG_OVERRIDE',
+    );
+
+    const snap = discoverSkillsSnapshot(ws, home, { builtinSkillsDir: builtinDir });
+    const byId = new Map(snap.skills.map((s) => [s.id, s]));
+
+    const expectedBuiltinIds = [
+      'architecture-planning',
+      'code-review-security',
+      'data-analysis',
+      'deep-internet-research',
+      'frontend-design-craft',
+      'spreadsheet-document-ops',
+      'systematic-debugging',
+      'tdd-refactoring',
+      'technical-docs-synthesis',
+      'verification-before-completion',
+    ];
+    for (const id of expectedBuiltinIds) {
+      const skill = byId.get(id);
+      expect(skill, `Expected skill ${id} to be discovered`).toBeDefined();
+      expect(skill!.description.length).toBeGreaterThan(10);
+    }
+
+    expect(byId.get('code-review-security')!.scope).toBe('project');
+    expect(byId.get('code-review-security')!.sourceRoot).toBe('.exovon/skills');
+    expect(byId.get('systematic-debugging')!.scope).toBe('user');
+    expect(byId.get('systematic-debugging')!.sourceRoot).toBe('~/.astrolabe/skills');
+
+    const builtinSkill = byId.get('architecture-planning')!;
+    expect(builtinSkill.scope).toBe('user');
+    expect(builtinSkill.sourceRoot).toBe('astrolabe/skills');
+    expect(builtinSkill.license).toBe('Apache-2.0');
+    expect(builtinSkill.allowedTools).toContain('submitPlan');
   });
 });

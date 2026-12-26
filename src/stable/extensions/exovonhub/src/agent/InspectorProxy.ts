@@ -1,114 +1,261 @@
 import * as http from 'http';
-import * as net from 'net';
-import * as fs from 'fs';
-import * as path from 'path';
-import * as zlib from 'zlib';
-import { INSPECTOR_SCRIPT } from './InspectorScript';
+import {
+    DriverCommandResult,
+    forwardHttpRequest,
+    forwardWsUpgrade,
+    injectBrowserScripts,
+    isLocalHostName,
+    normalizeTargetUrl,
+    wrapRenderedHtmlDocument,
+} from './browser/BrowserProxySupport';
+
+export type { DriverCommandResult };
+
+interface PendingCommand {
+    resolve: (result: DriverCommandResult) => void;
+    timer: NodeJS.Timeout;
+}
+
+interface SseWaiter {
+    resolve: (connected: boolean) => void;
+    timer: NodeJS.Timeout;
+}
 
 export class InspectorProxy {
     public static activeProxy: InspectorProxy | null = null;
-    
+
     private server: http.Server | null = null;
     private targetPort: number = 0;
+    private targetOrigin: string = '';
     private proxyPort: number = 0;
+    private inspectorEnabled: boolean = true;
     private onElementSelected: (elementData: any) => void;
     private sseClients: http.ServerResponse[] = [];
+    private sseWaiters: SseWaiter[] = [];
+    private pendingCommands = new Map<string, PendingCommand>();
+    private htmlPreviews = new Map<string, string>();
+    private commandSeq: number = 0;
 
     constructor(onElementSelected: (elementData: any) => void) {
         this.onElementSelected = onElementSelected;
         InspectorProxy.activeProxy = this;
     }
-    public pushSSEEvent(type: string, payload: any) {
+
+    public getProxyPort(): number {
+        return this.proxyPort;
+    }
+
+    public getTargetOrigin(): string {
+        return this.targetOrigin;
+    }
+
+    public getSseClientCount(): number {
+        return this.sseClients.length;
+    }
+
+    public setInspectorEnabled(enabled: boolean): void {
+        this.inspectorEnabled = enabled;
+        this.pushSSEEvent('inspectorMode', { enabled });
+    }
+
+    public pushSSEEvent(type: string, payload: any): void {
         const data = JSON.stringify({ type, ...payload });
-        this.sseClients.forEach(client => {
+        this.sseClients.forEach((client) => {
             try {
                 client.write(`data: ${data}\n\n`);
-            } catch (e) {}
+            } catch {
+                // Ignore closed client write errors
+            }
+        });
+    }
+
+    public waitForSseClient(timeoutMs = 5000): Promise<boolean> {
+        if (this.sseClients.length > 0) {
+            return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+            const waiter: SseWaiter = {
+                resolve,
+                timer: setTimeout(() => {
+                    this.sseWaiters = this.sseWaiters.filter((w) => w !== waiter);
+                    resolve(this.sseClients.length > 0);
+                }, timeoutMs),
+            };
+            this.sseWaiters.push(waiter);
+        });
+    }
+
+    public sendDriverCommand(
+        action: string,
+        params: Record<string, any> = {},
+        timeoutMs = 15000
+    ): Promise<DriverCommandResult> {
+        if (this.sseClients.length === 0) {
+            return Promise.resolve({
+                requestId: '',
+                ok: false,
+                error: 'No active browser SSE client connected',
+            });
+        }
+
+        const requestId = `drv_${++this.commandSeq}_${Date.now()}`;
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                this.pendingCommands.delete(requestId);
+                resolve({
+                    requestId,
+                    ok: false,
+                    error: `Browser command '${action}' timed out after ${timeoutMs}ms`,
+                });
+            }, timeoutMs);
+
+            this.pendingCommands.set(requestId, { resolve, timer });
+            this.pushSSEEvent('driverCommand', { requestId, action, params });
         });
     }
 
     public async start(targetPort: number): Promise<number> {
-        if (this.server && this.targetPort === targetPort && this.proxyPort) {
-            // Already running for this port, just return the existing proxy port
-            return this.proxyPort;
-        }
-
-        if (this.server) {
-            this.stop();
-        }
-
         this.targetPort = targetPort;
+        this.targetOrigin = `http://localhost:${targetPort}`;
+        this.inspectorEnabled = true;
+        return this.ensureServer();
+    }
+
+    public async registerHtmlPreview(title: string, html: string): Promise<string> {
+        const id = `p${++this.commandSeq}_${Date.now()}`;
+        this.htmlPreviews.set(id, wrapRenderedHtmlDocument(title, html));
+        if (this.htmlPreviews.size > 16) {
+            const oldestKey = this.htmlPreviews.keys().next().value;
+            if (oldestKey) this.htmlPreviews.delete(oldestKey);
+        }
+        const proxyPort = await this.ensureServer();
+        if (!this.targetOrigin) {
+            this.targetOrigin = `http://127.0.0.1:${proxyPort}`;
+        }
+        return `http://127.0.0.1:${proxyPort}/__exovon_html/${id}`;
+    }
+
+    public async startTargetUrl(rawUrl: string): Promise<string> {
+        const parsed = normalizeTargetUrl(rawUrl);
+        if (this.server === null) {
+            this.inspectorEnabled = false;
+        }
+        if (isLocalHostName(parsed.hostname)) {
+            const port = parsed.port ? parseInt(parsed.port, 10) : (parsed.protocol === 'https:' ? 443 : 80);
+            this.targetPort = port;
+            this.targetOrigin = `${parsed.protocol}//${parsed.hostname}:${port}`;
+        } else {
+            this.targetPort = 0;
+            this.targetOrigin = parsed.origin;
+        }
+        const proxyPort = await this.ensureServer();
+        return `http://127.0.0.1:${proxyPort}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+
+    private ensureServer(): Promise<number> {
+        if (this.server && this.proxyPort) {
+            return Promise.resolve(this.proxyPort);
+        }
+
         this.server = http.createServer((req, res) => this.handleRequest(req, res));
-        this.server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head));
-        
+        this.server.on('upgrade', (req, socket, head) => forwardWsUpgrade(this.targetOrigin, req, socket, head));
+
         return new Promise((resolve, reject) => {
             this.server?.listen(0, '127.0.0.1', () => {
                 const address = this.server?.address();
                 if (address && typeof address !== 'string') {
                     this.proxyPort = address.port;
-                    console.log(`Inspector Proxy running on port ${this.proxyPort}, forwarding to ${this.targetPort}`);
+                    console.log(`Inspector Proxy running on port ${this.proxyPort}, forwarding to ${this.targetOrigin}`);
                     resolve(this.proxyPort);
                 } else {
                     reject(new Error('Failed to bind proxy server'));
                 }
             });
-            
             this.server?.on('error', (err) => reject(err));
         });
     }
 
-    public stop() {
+    public stop(): void {
+        for (const [requestId, pending] of this.pendingCommands.entries()) {
+            clearTimeout(pending.timer);
+            pending.resolve({ requestId, ok: false, error: 'InspectorProxy stopped' });
+        }
+        this.pendingCommands.clear();
+
+        for (const waiter of this.sseWaiters.splice(0, this.sseWaiters.length)) {
+            clearTimeout(waiter.timer);
+            waiter.resolve(false);
+        }
+
         if (this.server) {
-            this.sseClients.forEach(c => c.end());
+            this.sseClients.forEach((c) => c.end());
             this.sseClients = [];
             if ((this.server as any).closeAllConnections) {
                 (this.server as any).closeAllConnections();
             }
             this.server.close();
             this.server = null;
+            this.proxyPort = 0;
         }
     }
 
-    private handleRequest(clientReq: http.IncomingMessage, clientRes: http.ServerResponse) {
-        // Handle SSE endpoint
-        if (clientReq.method === 'GET' && clientReq.url === '/__exovon_sse') {
+    private handleRequest(clientReq: http.IncomingMessage, clientRes: http.ServerResponse): void {
+        const reqUrl = new URL(clientReq.url || '/', 'http://127.0.0.1');
+        const pathname = reqUrl.pathname;
+
+        if (clientReq.method === 'GET' && pathname === '/__exovon_sse') {
             clientRes.writeHead(200, {
                 'Content-Type': 'text/event-stream',
                 'Cache-Control': 'no-cache',
                 'Connection': 'keep-alive',
-                'Access-Control-Allow-Origin': '*'
+                'Access-Control-Allow-Origin': '*',
             });
+            clientRes.write(': connected\n\n');
             this.sseClients.push(clientRes);
+            for (const waiter of this.sseWaiters.splice(0, this.sseWaiters.length)) {
+                clearTimeout(waiter.timer);
+                waiter.resolve(true);
+            }
             clientReq.on('close', () => {
-                this.sseClients = this.sseClients.filter(c => c !== clientRes);
+                this.sseClients = this.sseClients.filter((c) => c !== clientRes);
             });
             return;
         }
 
-        // Handle inspector callback
-        if (clientReq.method === 'POST' && clientReq.url === '/__exovon_inspector') {
-            let body = '';
-            clientReq.on('data', chunk => { body += chunk.toString(); });
-            clientReq.on('end', () => {
-                try {
-                    const data = JSON.parse(body);
-                    this.onElementSelected(data);
-                    clientRes.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
-                    clientRes.end(JSON.stringify({ success: true }));
-                } catch (e) {
-                    clientRes.writeHead(400);
-                    clientRes.end('Invalid JSON');
+        if (clientReq.method === 'POST' && pathname === '/__exovon_inspector') {
+            this.readJsonBody(clientReq, clientRes, (data) => {
+                this.onElementSelected(data);
+            });
+            return;
+        }
+
+        if (clientReq.method === 'POST' && pathname === '/__exovon_browser_result') {
+            this.readJsonBody(clientReq, clientRes, (data: DriverCommandResult) => {
+                if (data && data.requestId) {
+                    const pending = this.pendingCommands.get(data.requestId);
+                    if (pending) {
+                        clearTimeout(pending.timer);
+                        this.pendingCommands.delete(data.requestId);
+                        pending.resolve({
+                            requestId: data.requestId,
+                            ok: !!data.ok,
+                            data: data.data,
+                            error: data.error ?? null,
+                        });
+                    }
                 }
             });
             return;
         }
 
-        // Forward options requests (CORS)
-        if (clientReq.method === 'OPTIONS' && clientReq.url === '/__exovon_inspector') {
+        if (
+            clientReq.method === 'OPTIONS' &&
+            (pathname === '/__exovon_inspector' || pathname === '/__exovon_browser_result')
+        ) {
             clientRes.writeHead(204, {
                 'Access-Control-Allow-Origin': '*',
                 'Access-Control-Allow-Methods': 'POST, OPTIONS',
-                'Access-Control-Allow-Headers': 'Content-Type'
+                'Access-Control-Allow-Headers': 'Content-Type',
             });
             clientRes.end();
             return;
@@ -117,132 +264,81 @@ export class InspectorProxy {
         clientReq.on('error', () => {});
         clientRes.on('error', () => {});
 
-        const headers = { ...clientReq.headers, host: `localhost:${this.targetPort}` };
-        // Delete accept-encoding so the dev server returns raw HTML instead of gzip
-        delete headers['accept-encoding'];
-
-        const options = {
-            hostname: 'localhost',
-            port: this.targetPort,
-            path: clientReq.url,
-            method: clientReq.method,
-            headers: headers
-        };
-
-        const proxyReq = http.request(options, (proxyRes) => {
-            proxyRes.on('error', () => {});
-            
-            const isHtml = proxyRes.headers['content-type']?.includes('text/html');
-            
-            if (isHtml) {
-                // Intercept and inject script
-                let bodyHtml = '';
-                
-                const encoding = proxyRes.headers['content-encoding'];
-                let stream: any = proxyRes;
-                
-                if (encoding === 'gzip') {
-                    stream = proxyRes.pipe(zlib.createGunzip());
-                } else if (encoding === 'deflate') {
-                    stream = proxyRes.pipe(zlib.createInflate());
-                } else if (encoding === 'br') {
-                    stream = proxyRes.pipe(zlib.createBrotliDecompress());
-                }
-                
-                stream.on('data', (chunk: any) => { bodyHtml += chunk.toString(); });
-                stream.on('end', () => {
-                    const scriptTag = `\n<script type="text/javascript" id="exovon-inspector-script">\n${INSPECTOR_SCRIPT}\n</script>\n`;
-                    let injectedHtml = bodyHtml;
-                    if (bodyHtml.includes('</body>')) {
-                        injectedHtml = bodyHtml.replace('</body>', () => `${scriptTag}</body>`);
-                    } else {
-                        injectedHtml += scriptTag;
-                    }
-
-                    // Remove headers that might break injection or block inline scripts
-                    const headers = { ...proxyRes.headers };
-                    delete headers['content-length'];
-                    delete headers['content-encoding']; // We decompressed it!
-                    delete headers['content-security-policy'];
-                    delete headers['content-security-policy-report-only'];
-                    delete headers['x-webkit-csp'];
-                    delete headers['x-content-security-policy'];
-                    delete headers['x-frame-options'];
-                    
-                    clientRes.writeHead(proxyRes.statusCode || 200, headers);
-                    clientRes.end(injectedHtml);
-                });
-                
-                stream.on('error', (err: any) => {
-                    console.error('Decompression error:', err);
-                    if (!clientRes.headersSent) {
-                        clientRes.writeHead(500);
-                        clientRes.end('Proxy Decompression Error');
-                    }
-                });
-            } else {
-                // Pipe directly
-                const headers = { ...proxyRes.headers };
-                delete headers['x-frame-options'];
-                delete headers['content-security-policy'];
-                clientRes.writeHead(proxyRes.statusCode || 200, headers);
-                proxyRes.pipe(clientRes, { end: true });
+        if (clientReq.method === 'GET' && pathname.startsWith('/__exovon_html/')) {
+            const previewId = pathname.slice('/__exovon_html/'.length);
+            const rawHtml = this.htmlPreviews.get(previewId);
+            if (!rawHtml) {
+                clientRes.writeHead(404);
+                clientRes.end('HTML preview expired or not found');
+                return;
             }
-        });
-
-        proxyReq.on('error', (err) => {
-            console.error('Proxy Error:', err);
-            if (!clientRes.headersSent) {
-                clientRes.writeHead(502);
-                clientRes.end('Bad Gateway');
-            }
-        });
-
-        if (['GET', 'HEAD', 'OPTIONS'].includes(clientReq.method || 'GET')) {
-            proxyReq.end();
-        } else {
-            clientReq.pipe(proxyReq, { end: true });
+            const injected = injectBrowserScripts(rawHtml, undefined, this.inspectorEnabled);
+            clientRes.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-cache',
+            });
+            clientRes.end(injected);
+            return;
         }
+
+        if (clientReq.method === 'GET' && pathname === '/__exovon_ext') {
+            const rawExt = reqUrl.searchParams.get('url');
+            if (!rawExt) {
+                clientRes.writeHead(400);
+                clientRes.end('Missing url parameter');
+                return;
+            }
+            try {
+                const extUrl = normalizeTargetUrl(rawExt);
+                forwardHttpRequest({
+                    targetOrigin: extUrl.origin,
+                    reqPath: `${extUrl.pathname}${extUrl.search}`,
+                    proxyPort: this.proxyPort,
+                    clientReq,
+                    clientRes,
+                    injectBaseHref: extUrl.href,
+                    inspectorEnabled: this.inspectorEnabled,
+                });
+            } catch {
+                clientRes.writeHead(400);
+                clientRes.end('Invalid target URL');
+            }
+            return;
+        }
+
+        if (!this.targetOrigin) {
+            clientRes.writeHead(404);
+            clientRes.end('No proxy target configured');
+            return;
+        }
+
+        forwardHttpRequest({
+            targetOrigin: this.targetOrigin,
+            reqPath: clientReq.url || '/',
+            proxyPort: this.proxyPort,
+            clientReq,
+            clientRes,
+            inspectorEnabled: this.inspectorEnabled,
+        });
     }
 
-    private handleUpgrade(req: http.IncomingMessage, socket: any, head: Buffer) {
-        const options = {
-            port: this.targetPort,
-            hostname: 'localhost',
-            method: req.method,
-            path: req.url,
-            headers: req.headers
-        };
-
-        const proxyReq = http.request(options);
-        proxyReq.on('error', (err) => {
-            console.error('WebSocket Proxy Error:', err);
-            socket.end();
-        });
-
-        proxyReq.on('response', (res) => {
-            res.on('error', () => {});
-            socket.write(`HTTP/${res.httpVersion} ${res.statusCode} ${res.statusMessage}\r\n`);
-            for (const [key, value] of Object.entries(res.headers)) {
-                socket.write(`${key}: ${value}\r\n`);
+    private readJsonBody(
+        req: http.IncomingMessage,
+        res: http.ServerResponse,
+        onParsed: (data: any) => void
+    ): void {
+        let body = '';
+        req.on('data', (chunk) => { body += chunk.toString(); });
+        req.on('end', () => {
+            try {
+                const data = JSON.parse(body);
+                onParsed(data);
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+                res.end(JSON.stringify({ success: true }));
+            } catch {
+                res.writeHead(400);
+                res.end('Invalid JSON');
             }
-            socket.write('\r\n');
-            res.pipe(socket);
         });
-
-        proxyReq.on('upgrade', (proxyRes, proxySocket, proxyHead) => {
-            socket.on('error', () => {});
-            proxySocket.on('error', () => {});
-            
-            socket.write(`HTTP/${req.httpVersion} 101 Switching Protocols\r\n`);
-            for (const [key, value] of Object.entries(proxyRes.headers)) {
-                socket.write(`${key}: ${value}\r\n`);
-            }
-            socket.write('\r\n');
-            proxySocket.pipe(socket);
-            socket.pipe(proxySocket);
-        });
-
-        proxyReq.end();
     }
 }

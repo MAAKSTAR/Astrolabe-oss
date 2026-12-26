@@ -175,4 +175,30 @@ describe('ProjectMemoryService', () => {
     expect(disk.sessions[0]).not.toContain('base64,');
     expect(disk.sessions[0]).toContain('assets/panel.png');
   });
+
+  it('keeps staticForKvCache memory index byte-identical across new sessions and timestamps', async () => {
+    const ws = makeTempWorkspace();
+    const memoryDir = path.join(ws, '.vscode');
+    fs.mkdirSync(memoryDir, { recursive: true });
+    fs.writeFileSync(path.join(memoryDir, 'project_memory.json'), JSON.stringify({
+      lastUpdated: '2026-12-06T01:00:00.000Z',
+      sessions: ['[Session on 12/6/2026, 1:00:00 AM]\nInitial session'],
+    }));
+
+    const firstIndex = await buildProjectMemoryIndex(ws, { staticForKvCache: true });
+
+    fs.writeFileSync(path.join(memoryDir, 'project_memory.json'), JSON.stringify({
+      lastUpdated: '2026-12-06T09:30:00.000Z',
+      sessions: [
+        '[Session on 12/6/2026, 1:00:00 AM]\nInitial session',
+        '[Session on 12/6/2026, 9:30:00 AM]\nAdded snake game',
+      ],
+    }));
+
+    const secondIndex = await buildProjectMemoryIndex(ws, { staticForKvCache: true });
+    expect(secondIndex).toBe(firstIndex);
+    expect(secondIndex).toContain('queryProjectMemory');
+    expect(secondIndex).not.toContain('Sessions Stored:');
+    expect(secondIndex).not.toContain('Last Updated:');
+  });
 });

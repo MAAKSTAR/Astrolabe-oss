@@ -29,10 +29,14 @@ export interface ModelTuningPreference {
   offload_ple_to_cpu?: boolean;
   plePath?: string;
   ple_path?: string;
+  mmprojPath?: string;
+  mmproj_path?: string;
   overrideTensor?: string;
   override_tensor?: string;
   speculativeType?: string;
   speculative_type?: string;
+  specDraftModel?: string;
+  spec_draft_model?: string;
   specDraftNMax?: number;
   spec_draft_n_max?: number;
   specDraftNMin?: number;
@@ -158,8 +162,10 @@ export interface InspectorTuningState {
   lazyMode?: 'auto' | 'on' | 'off';
   offloadPleToCpu?: boolean;
   plePath?: string;
+  mmprojPath?: string;
   overrideTensor?: string;
   speculativeType?: string;
+  specDraftModel?: string;
   specDraftNMax?: number;
   specDraftNMin?: number;
   lookupCachePath?: string;
@@ -308,10 +314,12 @@ export function buildModelTuningRequest(
             ? { offload_ple_to_cpu: state.offloadPleToCpu }
             : {}),
           ...(state.plePath?.trim() ? { ple_path: state.plePath.trim() } : {}),
+          ...(state.mmprojPath?.trim() ? { mmproj_path: state.mmprojPath.trim() } : {}),
           ...(state.overrideTensor?.trim() ? { override_tensor: state.overrideTensor.trim() } : {}),
           ...(state.speculativeType && state.speculativeType !== 'none'
             ? {
                 speculative_type: state.speculativeType,
+                ...(state.specDraftModel?.trim() ? { spec_draft_model: state.specDraftModel.trim() } : {}),
                 ...(typeof state.specDraftNMax === 'number'
                   ? { spec_draft_n_max: state.specDraftNMax }
                   : {}),
@@ -330,8 +338,10 @@ export function buildModelTuningRequest(
             ? { offloadPleToCpu: state.offloadPleToCpu }
             : {}),
           ...(state.plePath?.trim() ? { plePath: state.plePath.trim() } : {}),
+          ...(state.mmprojPath?.trim() ? { mmprojPath: state.mmprojPath.trim() } : {}),
           ...(state.overrideTensor?.trim() ? { overrideTensor: state.overrideTensor.trim() } : {}),
           ...(state.speculativeType ? { speculativeType: state.speculativeType } : {}),
+          ...(state.specDraftModel?.trim() ? { specDraftModel: state.specDraftModel.trim() } : {}),
           ...(typeof state.specDraftNMax === 'number' ? { specDraftNMax: state.specDraftNMax } : {}),
           ...(typeof state.specDraftNMin === 'number' ? { specDraftNMin: state.specDraftNMin } : {}),
           ...(state.lookupCachePath?.trim() ? { lookupCachePath: state.lookupCachePath.trim() } : {}),

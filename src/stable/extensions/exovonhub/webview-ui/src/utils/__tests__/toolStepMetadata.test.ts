@@ -240,4 +240,56 @@ describe('toolStepMetadata', () => {
     expect(meta.actionVerb).toBe('Compacted context');
     expect(meta.targetDisplay).toBe('~4,800 → ~620 tokens (-4,180)');
   });
+
+  it('maps multiReadFiles, multiReplaceFiles, and Simple Browser driver tools cleanly', () => {
+    const multiReadMeta = resolveToolStepMeta({
+      type: 'tool',
+      toolName: 'multi_read_files',
+      content: JSON.stringify({ files: ['a.ts', 'src/b.ts', 'c.ts'] }),
+    });
+    expect(multiReadMeta).toMatchObject({
+      iconKind: 'readFile',
+      actionVerb: 'Read Files',
+      targetDisplay: '3 files',
+      filePath: 'a.ts',
+    });
+    expect(multiReadMeta.fileItems).toHaveLength(3);
+
+    const multiEditMeta = resolveToolStepMeta({
+      type: 'tool',
+      toolName: 'multi_replace_files',
+      content: JSON.stringify({ edits: [{ relativePath: 'a.ts' }, { relativePath: 'src/b.ts' }] }),
+    });
+    expect(multiEditMeta).toMatchObject({
+      iconKind: 'codeEdit',
+      actionVerb: 'Multi-Edit',
+      targetDisplay: '2 files',
+      filePath: 'a.ts',
+    });
+    expect(multiEditMeta.fileItems).toHaveLength(2);
+
+    expect(
+      resolveToolStepMeta({
+        type: 'tool',
+        toolName: 'browser_click',
+        content: JSON.stringify({ selector: '#submit-btn' }),
+      })
+    ).toMatchObject({ iconKind: 'fetchPage', actionVerb: 'Click', targetDisplay: '#submit-btn' });
+
+    expect(
+      resolveToolStepMeta({
+        type: 'tool',
+        toolName: 'browserType',
+        content: JSON.stringify({ selector: 'input.search', value: 'astrolabe' }),
+      })
+    ).toMatchObject({ iconKind: 'fetchPage', actionVerb: 'Type', targetDisplay: 'input.search' });
+
+    expect(
+      resolveToolStepMeta({
+        type: 'tool',
+        toolName: 'browser_read_page',
+        content: '{}',
+      })
+    ).toMatchObject({ iconKind: 'fetchPage', actionVerb: 'Inspect Page', targetDisplay: 'DOM snapshot' });
+  });
 });

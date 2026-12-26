@@ -189,11 +189,17 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
   const [plePath, setPlePath] = useState<string>(
     () => savedPreference?.plePath ?? savedPreference?.ple_path ?? '',
   );
+  const [mmprojPath, setMmprojPath] = useState<string>(
+    () => savedPreference?.mmprojPath ?? savedPreference?.mmproj_path ?? '',
+  );
   const [overrideTensor, setOverrideTensor] = useState<string>(
     () => savedPreference?.overrideTensor ?? savedPreference?.override_tensor ?? '',
   );
   const [speculativeType, setSpeculativeType] = useState<string>(
     () => savedPreference?.speculativeType ?? savedPreference?.speculative_type ?? 'none',
+  );
+  const [specDraftModel, setSpecDraftModel] = useState<string>(
+    () => savedPreference?.specDraftModel ?? savedPreference?.spec_draft_model ?? '',
   );
   const [specDraftNMax, setSpecDraftNMax] = useState<number>(
     () => savedPreference?.specDraftNMax ?? savedPreference?.spec_draft_n_max ?? 3,
@@ -295,6 +301,29 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
       if (m.id === model?.id) return false;
       const mMeta = extractModelMetadata(m.id, m);
       return mMeta.componentRole === 'ple' || String(m.path || m.id || '').toLowerCase().endsWith('.gguf_file');
+    });
+  }, [availableLocalModels, model?.id]);
+
+  const availableMmprojs = useMemo(() => {
+    if (!availableLocalModels || !Array.isArray(availableLocalModels)) return [];
+    return availableLocalModels.filter(m => {
+      if (m.id === model?.id) return false;
+      const mMeta = extractModelMetadata(m.id, m);
+      return mMeta.componentRole === 'mmproj' || mMeta.isMmproj;
+    });
+  }, [availableLocalModels, model?.id]);
+
+  const availableDraftModels = useMemo(() => {
+    if (!availableLocalModels || !Array.isArray(availableLocalModels)) return [];
+    return availableLocalModels.filter(m => {
+      if (m.id === model?.id) return false;
+      const lower = String(m.relative_path || m.path || m.id || '').toLowerCase();
+      return (
+        m.component_role === 'draft' ||
+        lower.includes('dflash') ||
+        lower.includes('eagle3') ||
+        lower.includes('/draft/')
+      );
     });
   }, [availableLocalModels, model?.id]);
 
@@ -568,8 +597,10 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
         lazyMode,
         offloadPleToCpu,
         plePath,
+        mmprojPath,
         overrideTensor,
         speculativeType,
+        specDraftModel,
         specDraftNMax,
         specDraftNMin,
         lookupCachePath,
@@ -1035,7 +1066,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                   {copiedPath ? '✓ Copied' : 'Copy Full Path'}
                 </button>
               </div>
-              <div className="p-2.5 rounded-lg bg-zinc-950/80 border border-white/10 font-mono text-xs text-zinc-200 select-all break-all">
+              <div className="p-2.5 rounded-lg bg-white/[0.04] border border-white/[0.08] font-mono text-xs text-zinc-200 select-all break-all">
                 {meta.filePath}
               </div>
             </div>
@@ -2009,7 +2040,7 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
                 <p className="text-xs text-zinc-300 leading-relaxed font-normal">
                   This file is a standalone component module rather than an independent generative engine. When executing visual generation or multimodal chat, the Astrolabe daemon automatically pairs this component with the active primary diffusion or LLM backbone.
                 </p>
-                <div className="p-3 rounded-lg bg-zinc-950/60 border border-white/5 space-y-1 text-xs text-zinc-400">
+                <div className="p-3 rounded-lg bg-white/[0.03] border border-white/[0.06] space-y-1 text-xs text-zinc-400">
                   <div className="font-semibold text-zinc-200">Recommended Pairing:</div>
                   <div>• For VAE / AE files: Auto-selected for latent decoding in Diffusion & Flow models.</div>
                   <div>• For CLIP / T5 files: Auto-selected for text prompt conditioning in DiT architectures.</div>
@@ -2094,16 +2125,22 @@ export const ModelInspector: React.FC<ModelInspectorProps> = ({
               reasoningEffort={reasoningEffort}
               setReasoningEffort={setReasoningEffort}
               availablePleTables={availablePleTables}
+              availableMmprojs={availableMmprojs}
+              availableDraftModels={availableDraftModels}
               lazyMode={lazyMode}
               setLazyMode={setLazyMode}
               offloadPleToCpu={offloadPleToCpu}
               setOffloadPleToCpu={setOffloadPleToCpu}
               plePath={plePath}
               setPlePath={setPlePath}
+              mmprojPath={mmprojPath}
+              setMmprojPath={setMmprojPath}
               overrideTensor={overrideTensor}
               setOverrideTensor={setOverrideTensor}
               speculativeType={speculativeType}
               setSpeculativeType={setSpeculativeType}
+              specDraftModel={specDraftModel}
+              setSpecDraftModel={setSpecDraftModel}
               specDraftNMax={specDraftNMax}
               setSpecDraftNMax={setSpecDraftNMax}
               specDraftNMin={specDraftNMin}

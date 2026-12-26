@@ -6,6 +6,16 @@ export interface PlanStep {
   status: 'pending' | 'running' | 'success' | 'failed' | 'stopped';
 }
 
+export interface TaskChecklistItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+}
+
+export interface TaskChecklistState {
+  tasks: TaskChecklistItem[];
+  taskFilePath: string;
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -29,6 +39,33 @@ export interface TimelineEvent {
   filePath?: string;
   isPreparing?: boolean;
   bytesStreamed?: number;
+}
+
+export interface UserQuestionOption {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface UserQuestionItem {
+  id: string;
+  question: string;
+  multiSelect: boolean;
+  allowCustom: boolean;
+  options: UserQuestionOption[];
+}
+
+export interface UserQuestionPrompt {
+  questionId: string;
+  title?: string;
+  questions: UserQuestionItem[];
+}
+
+export interface UserQuestionAnswer {
+  id: string;
+  question: string;
+  selected: string[];
+  customText?: string;
 }
 
 export interface InferenceMetrics {
@@ -68,6 +105,11 @@ export interface Message {
   isCancelled?: boolean;
   isPlanReview?: boolean;
   planMarkdown?: string;
+  isUserQuestion?: boolean;
+  parentMessageId?: string;
+  userQuestionPrompt?: UserQuestionPrompt;
+  userQuestionStatus?: 'pending' | 'answered' | 'dismissed';
+  userQuestionAnswers?: UserQuestionAnswer[];
   startTime?: number;
   endTime?: number;
   images?: string[]; // Array of base64 data URLs
@@ -91,6 +133,26 @@ export interface Message {
     afterTokens: number;
     savedTokens: number;
   };
+  turnDiff?: TurnDiffSummary;
+}
+
+export interface TurnFileDiffEntry {
+  relativePath: string;
+  baseName: string;
+  dirLabel: string;
+  status: 'modified' | 'added' | 'deleted';
+  addedLines: number;
+  deletedLines: number;
+  beforePath: string;
+  afterPath: string;
+}
+
+export interface TurnDiffSummary {
+  turnId: string;
+  totalFiles: number;
+  totalAdded: number;
+  totalDeleted: number;
+  files: TurnFileDiffEntry[];
 }
 
 export interface Deployment {

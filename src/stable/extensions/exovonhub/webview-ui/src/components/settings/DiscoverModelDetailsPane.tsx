@@ -166,7 +166,7 @@ export function DiscoverModelDetailsPane({
               <select
                 value={selectedQuantIndex}
                 onChange={(e) => onSelectQuantIndex(Number(e.target.value))}
-                className="w-full bg-zinc-950 border border-white/15 rounded-xl px-4 py-2.5 text-xs text-white font-mono appearance-none focus:outline-none focus:border-white/40 cursor-pointer shadow-inner"
+                className="w-full bg-white/[0.04] border border-white/[0.10] rounded-lg px-4 py-2.5 text-xs text-white font-mono appearance-none focus:outline-none focus:border-white/30 cursor-pointer"
               >
                 {availableQuants.map((q, idx) => (
                   <option key={idx} value={idx}>
@@ -182,7 +182,7 @@ export function DiscoverModelDetailsPane({
             </div>
 
             {activeDownloadItem && (
-              <div className="bg-zinc-950/80 border border-white/10 rounded-xl p-3.5 space-y-2 font-mono">
+              <div className="bg-white/[0.03] border border-white/[0.07] rounded-lg p-3.5 space-y-2 font-mono">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-zinc-300 font-semibold flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />

@@ -130,6 +130,7 @@ cat << 'ARGV_EOF' > "$ASTROLABE_CONFIG_DIR/argv.json"
 {
 	"ozone-platform-hint": "auto",
 	"enable-features": "WaylandWindowDecorations",
+	"disable-hardware-acceleration": true,
 	"enable-crash-reporter": false
 }
 ARGV_EOF

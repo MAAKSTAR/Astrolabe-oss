@@ -67,3 +67,20 @@ export function stripLeakedThoughtMarkup(rawText: string, trimEdges = true): str
     .replace(/<\|?channel\|?>/gi, '');
   return trimEdges ? cleaned.trim() : cleaned;
 }
+
+/**
+ * Strips only LLM reasoning/channel delimiter tokens inside a Thinking block,
+ * preserving HTML, JSX, SVG, and XML tags when a model thinks about code.
+ */
+export function stripThoughtWrapperMarkup(rawText: string): string {
+  if (!rawText) return '';
+  return rawText
+    .replace(/<\|?channel\|?>(?:thought|analysis|thinking|final|model)(?:<\|message\|>)?/gi, '')
+    .replace(/<channel\|thought>/gi, '')
+    .replace(/<\/?(?:thought|think|reasoning|reason|thinking|channel)(?:\s*\|?>|(?=[ \t]+\S|\r?\n|$))/gi, '')
+    .replace(/<\|(?:thought|think|reasoning|reason|thinking)\|?>/gi, '')
+    .replace(/<\|?(?:start_of_thought|begin_of_thought|end_of_thought|start_thinking|end_thinking)\|?>/gi, '')
+    .replace(/<channel\|>/gi, '')
+    .replace(/<\|?channel\|?>/gi, '')
+    .trim();
+}

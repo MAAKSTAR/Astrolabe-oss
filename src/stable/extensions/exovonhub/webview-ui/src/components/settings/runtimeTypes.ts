@@ -30,6 +30,8 @@ export interface RuntimeCatalogEntry {
   installed: boolean;
   installed_backends: string[];
   active_version: string | null;
+  latest_version?: string | null;
+  update_available?: boolean;
   binary_path: string | null;
   endpoint_url: string | null;
   supported_formats: string[];

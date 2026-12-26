@@ -51,6 +51,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models/load", post(load_model))
         .route("/v1/models/load/status", get(load_status))
         .route("/v1/models/unload", post(unload_model))
+        .route("/v1/models/clear_kv", post(clear_kv_cache))
         .route("/v1/models/organize", post(organize_models_handler))
         .route("/v1/models/move", post(move_model_handler))
         .route("/v1/models/download", post(download_model))
@@ -287,6 +288,10 @@ pub struct LoadRequest {
     pub override_tensor: Option<String>,
     #[serde(default, alias = "speculativeType")]
     pub speculative_type: Option<String>,
+    #[serde(default, alias = "specDraftModel")]
+    pub spec_draft_model: Option<String>,
+    #[serde(default, alias = "specDraftNGpuLayers")]
+    pub spec_draft_n_gpu_layers: Option<i32>,
     #[serde(default, alias = "specDraftNMax")]
     pub spec_draft_n_max: Option<u32>,
     #[serde(default, alias = "specDraftNMin")]
@@ -299,6 +304,10 @@ pub struct LoadRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default, alias = "reasoningBudget")]
     pub reasoning_budget: Option<i32>,
+    #[serde(default, alias = "mmprojPath")]
+    pub mmproj_path: Option<String>,
+    #[serde(default, alias = "cacheRamMib")]
+    pub cache_ram_mib: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -598,6 +607,16 @@ fn build_load_request_for_model(path: &str) -> LoadRequest {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let spec_draft_model = pref.as_ref()
+        .and_then(|p| p.get("specDraftModel").or_else(|| p.get("spec_draft_model")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let spec_draft_n_gpu_layers = pref.as_ref()
+        .and_then(|p| p.get("specDraftNGpuLayers").or_else(|| p.get("spec_draft_n_gpu_layers")))
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+
     let spec_draft_n_max = pref.as_ref()
         .and_then(|p| p.get("specDraftNMax").or_else(|| p.get("spec_draft_n_max")))
         .and_then(|v| v.as_u64())
@@ -647,6 +666,8 @@ fn build_load_request_for_model(path: &str) -> LoadRequest {
         ple_path,
         override_tensor,
         speculative_type,
+        spec_draft_model,
+        spec_draft_n_gpu_layers,
         spec_draft_n_max,
         spec_draft_n_min,
         lookup_cache_path,
@@ -1142,10 +1163,16 @@ pub async fn load_model_internal(
                 None
             }
         });
-    let effective_rt_id = requested_rt
+    let mut effective_rt_id = requested_rt
         .clone()
         .or(pref_rt)
         .unwrap_or_else(|| crate::runtime_paths::normalize_runtime_id(&registry.default_runtime_id));
+    let is_fv51_req = crate::models_fv51::is_fv51_model_ref(&req.model_path);
+    if is_fv51_req && registry.external_endpoints.contains_key("neutrino-vk") {
+        effective_rt_id = "neutrino-vk".to_string();
+    } else if !is_fv51_req && effective_rt_id == "neutrino-vk" && requested_rt.is_none() {
+        effective_rt_id = "llama-cpp".to_string();
+    }
     let rt_entry = crate::runtime_catalog::resolve_runtime_entry_sync(&effective_rt_id, &registry);
 
     // Handle external OpenAI endpoints (Ollama, LM Studio, custom URL) without requiring local files
@@ -1155,24 +1182,62 @@ pub async fn load_model_internal(
                 .endpoint_url
                 .clone()
                 .unwrap_or_else(|| entry.repo_or_url.clone());
-            let model_name = req.model_path.trim().to_string();
+            let mut active_label = req.model_path.trim().to_string();
+            let mut proxy_model_name = active_label.clone();
+            let mut proxy_ctx_size: Option<u32> = if req.ctx_size > 0 { Some(req.ctx_size) } else { None };
+            if effective_rt_id == "neutrino-vk" {
+                set_loading_stage(&state.loading_model, &req.model_path, 35, "Starting Neutrino-2 Vulkan server...").await;
+                let resolved_mp = {
+                    let p = PathBuf::from(req.model_path.trim());
+                    if p.is_absolute() && p.exists() {
+                        p
+                    } else {
+                        PathBuf::from(&state.models_dir).join(req.model_path.trim())
+                    }
+                };
+                let launch_opts = crate::models_fv51::NeutrinoLaunchOpts {
+                    model_path: resolved_mp.to_string_lossy().to_string(),
+                    models_dir: state.models_dir.clone(),
+                    alias: Some("neutrino-2".to_string()),
+                    ctx_size: if req.ctx_size > 0 { Some(req.ctx_size) } else { Some(131072) },
+                    n_batch: if req.n_batch > 0 { Some(req.n_batch) } else { Some(512) },
+                    n_ubatch: if req.n_ubatch > 0 { Some(req.n_ubatch.min(1024)) } else { Some(512) },
+                    cache_type_k: req.cache_type_k.clone(),
+                    cache_type_v: req.cache_type_v.clone(),
+                    flash_attn: Some(req.flash_attn),
+                    reasoning_mode: req.reasoning_mode.clone(),
+                    reasoning_effort: req.reasoning_effort.clone(),
+                };
+                let live_ctx = crate::models_fv51::ensure_neutrino_server_running(&endpoint_url, Some(&launch_opts))
+                    .await
+                    .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+                proxy_ctx_size = live_ctx.or(proxy_ctx_size).or(Some(131072));
+                proxy_model_name = "neutrino-2".to_string();
+                if let Some(fname) = Path::new(&active_label).file_name().and_then(|s| s.to_str()) {
+                    if fname.to_ascii_lowercase().ends_with(".weights") {
+                        active_label = fname.to_string();
+                    }
+                }
+            }
             let proxy = crate::runtime_process::ExternalEndpointEngine {
                 runtime_id: effective_rt_id.clone(),
                 endpoint_url,
-                model_name: model_name.clone(),
+                model_name: proxy_model_name,
+                ctx_size: proxy_ctx_size,
             };
             {
                 let mut state_engine = state.engine.write().await;
                 *state_engine = Some(crate::ActiveEngine::ExternalProxy(proxy));
             }
-            *state.active_model.write().await = Some(model_name.clone());
+            *state.active_model.write().await = Some(active_label.clone());
             *state.active_runtime_id.write().await = Some(effective_rt_id.clone());
             *state.active_runtime_caps.write().await = Some(entry.capabilities.clone());
             set_loading_stage(&state.loading_model, &req.model_path, 100, "Model ready").await;
             return Ok(serde_json::json!({
                 "status": "loaded",
-                "model": model_name,
+                "model": active_label,
                 "runtime_id": effective_rt_id,
+                "ctx_size": proxy_ctx_size,
             }));
         }
     }
@@ -1440,6 +1505,24 @@ pub async fn load_model_internal(
                         .to_string()
                 }
             });
+            let resolved_draft = req.spec_draft_model.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")).map(|p| {
+                let pb = Path::new(p);
+                if pb.is_absolute() {
+                    p.to_string()
+                } else {
+                    resolve_model_path_in_workspace(&state.models_dir, p, &["components/draft", "llm", "components"])
+                        .to_string_lossy()
+                        .to_string()
+                }
+            });
+            let resolved_mmproj = crate::mmproj::resolve_mmproj_path(
+                &state.models_dir,
+                &resolved,
+                req.mmproj_path.as_deref(),
+            );
+            if let Some(ref mm) = resolved_mmproj {
+                tracing::info!("👁️ Attaching companion Vision Projector (--mmproj): {}", mm);
+            }
             let llama_opts = crate::llama_args::LlamaLoadOptions {
                 model_path: resolved_path.clone(),
                 port: 47995,
@@ -1458,12 +1541,16 @@ pub async fn load_model_internal(
                 ple_path: resolved_ple,
                 override_tensor: req.override_tensor.clone(),
                 speculative_type: req.speculative_type.clone(),
+                spec_draft_model: resolved_draft,
+                spec_draft_n_gpu_layers: req.spec_draft_n_gpu_layers,
                 spec_draft_n_max: req.spec_draft_n_max,
                 spec_draft_n_min: req.spec_draft_n_min,
                 lookup_cache_path: req.lookup_cache_path.clone(),
                 reasoning_mode: clamped_reasoning_mode,
                 reasoning_effort: clamped_reasoning_effort,
                 reasoning_budget: req.reasoning_budget,
+                mmproj_path: resolved_mmproj,
+                cache_ram_mib: req.cache_ram_mib,
             };
             let server_engine = crate::llama_server::LlamaServerEngine::load_with_options(
                 binary_override,
@@ -1570,6 +1657,41 @@ async fn unload_model(
     }
 
     Json(serde_json::json!({ "status": "unloaded" }))
+}
+
+/// POST /v1/models/clear_kv — Erase active llama-server KV cache slots cleanly
+async fn clear_kv_cache(
+    State(state): State<Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let server_port = {
+        let engine = state.engine.read().await;
+        match engine.as_ref() {
+            Some(crate::ActiveEngine::LlamaServer(s)) => Some(s.port),
+            _ => None,
+        }
+    };
+
+    let mut erased_slots = 0u32;
+    if let Some(port) = server_port {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(1200))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        if let Ok(res) = client
+            .post(format!("http://127.0.0.1:{}/slots/0?action=erase", port))
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                erased_slots = 1;
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "status": "cleared",
+        "erased_slots": erased_slots,
+    }))
 }
 
 /// GET /v1/system/config — Get current system configurations (HF token, mirror, network concurrency)
@@ -2103,6 +2225,7 @@ async fn health_check(
         Some(crate::ActiveEngine::Llama(l)) => Some(l.ctx_size),
         Some(crate::ActiveEngine::LlamaServer(s)) => Some(s.ctx_size),
         Some(crate::ActiveEngine::RuntimeProcess(rp)) => Some(rp.ctx_size),
+        Some(crate::ActiveEngine::ExternalProxy(ep)) => ep.ctx_size,
         _ => None,
     };
     drop(engine_guard);
@@ -2128,9 +2251,13 @@ async fn health_check(
     drop(diff_guard);
 
     let loading_model = state.loading_model.read().await.clone();
-    let active_reasoning_capabilities = active
-        .as_deref()
-        .and_then(|p| models::get_cached_reasoning_capabilities(std::path::Path::new(p)));
+    let active_reasoning_capabilities = active.as_deref().and_then(|p| {
+        if crate::models_fv51::is_fv51_model_ref(p) {
+            Some(crate::models_fv51::default_fv51_reasoning_capabilities())
+        } else {
+            models::get_cached_reasoning_capabilities(std::path::Path::new(p))
+        }
+    });
 
     Json(HealthResponse {
         status: "ok".to_string(),

@@ -16,16 +16,22 @@ export interface TextLlmOffloadSpecControlsProps {
   setUseMmap: (val: boolean) => void;
   setFlashAttn: (val: boolean) => void;
   availablePleTables: PleTableOption[];
+  availableMmprojs: PleTableOption[];
+  availableDraftModels?: PleTableOption[];
   lazyMode: 'auto' | 'on' | 'off';
   setLazyMode: (val: 'auto' | 'on' | 'off') => void;
   offloadPleToCpu: boolean;
   setOffloadPleToCpu: (val: boolean) => void;
   plePath: string;
   setPlePath: (val: string) => void;
+  mmprojPath: string;
+  setMmprojPath: (val: string) => void;
   overrideTensor: string;
   setOverrideTensor: (val: string) => void;
   speculativeType: string;
   setSpeculativeType: (val: string) => void;
+  specDraftModel?: string;
+  setSpecDraftModel?: (val: string) => void;
   specDraftNMax: number;
   setSpecDraftNMax: (val: number) => void;
   specDraftNMin: number;
@@ -36,7 +42,12 @@ export interface TextLlmOffloadSpecControlsProps {
 
 const SPECULATIVE_MODES = [
   { value: 'none', label: 'None (Disabled)' },
+  { value: 'draft-dflash2', label: 'DFlash2 Block-Diffusion Draft (draft-dflash2)', qwen4Rec: true },
+  { value: 'draft-dflash', label: 'DFlash Block Draft (draft-dflash)' },
   { value: 'draft-mtp', label: 'Built-in MTP Head (draft-mtp)', qwen4Rec: true },
+  { value: 'draft-dspark', label: 'DSpark Draft (draft-dspark)' },
+  { value: 'draft-eagle3', label: 'EAGLE-3 Draft (draft-eagle3)' },
+  { value: 'draft-simple', label: 'Draft Model (draft-simple)' },
   { value: 'ngram-cache', label: 'N-Gram Cache (ngram-cache)' },
   { value: 'ngram-simple', label: 'N-Gram Simple (ngram-simple)' },
   { value: 'ngram-mod', label: 'N-Gram Mod (ngram-mod)' },
@@ -44,22 +55,36 @@ const SPECULATIVE_MODES = [
   { value: 'ngram-map-k4v', label: 'N-Gram Map-K4V (ngram-map-k4v)' },
 ];
 
+const NEEDS_DRAFT_MODEL = new Set([
+  'draft-dflash2',
+  'draft-dflash',
+  'draft-dspark',
+  'draft-eagle3',
+  'draft-simple',
+]);
+
 export function TextLlmOffloadSpecControls({
   modelMeta,
   useMmap,
   setUseMmap,
   setFlashAttn,
   availablePleTables,
+  availableMmprojs,
+  availableDraftModels = [],
   lazyMode,
   setLazyMode,
   offloadPleToCpu,
   setOffloadPleToCpu,
   plePath,
   setPlePath,
+  mmprojPath,
+  setMmprojPath,
   overrideTensor,
   setOverrideTensor,
   speculativeType,
   setSpeculativeType,
+  specDraftModel = '',
+  setSpecDraftModel,
   specDraftNMax,
   setSpecDraftNMax,
   specDraftNMin,
@@ -70,8 +95,9 @@ export function TextLlmOffloadSpecControls({
   const haystack = `${modelMeta.cleanId || ''} ${modelMeta.basename || ''} ${modelMeta.displayName || ''} ${modelMeta.architecture || ''}`;
   const isQwen4 = /qwen4|engram/i.test(haystack);
   const isNgram = speculativeType.startsWith('ngram-');
+  const needsDraftModel = NEEDS_DRAFT_MODEL.has(speculativeType);
   const hasAnyOverride = Boolean(
-    plePath.trim() || lookupCachePath.trim() || overrideTensor.trim(),
+    plePath.trim() || specDraftModel.trim() || lookupCachePath.trim() || overrideTensor.trim(),
   );
 
   const applyQwen4Preset = () => {
@@ -191,6 +217,35 @@ export function TextLlmOffloadSpecControls({
           </select>
         </div>
 
+        {needsDraftModel && setSpecDraftModel && (
+          <div className="space-y-1.5 pt-1">
+            <label className="text-xs font-medium text-zinc-200 block">
+              Draft Model (--spec-draft-model)
+            </label>
+            <select
+              value={specDraftModel}
+              onChange={(e) => setSpecDraftModel(e.target.value)}
+              className="w-full bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-white/40 cursor-pointer"
+            >
+              <option value="">Select companion DFlash2 / draft GGUF…</option>
+              {availableDraftModels.map((dm) => {
+                const val = dm.path || dm.id;
+                const label = dm.relative_path || dm.name || dm.id;
+                return (
+                  <option key={val} value={val}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+            {availableDraftModels.length === 0 && (
+              <p className="text-[11px] text-amber-300/90">
+                No draft GGUF detected yet. Place a DFlash2 GGUF (e.g. Qwen4-35B-A3B-DFlash2-Q8_0.gguf) under components/draft/ or llm/.
+              </p>
+            )}
+          </div>
+        )}
+
         {speculativeType !== 'none' && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
             <div className="space-y-1">
@@ -201,7 +256,7 @@ export function TextLlmOffloadSpecControls({
               <input
                 type="range"
                 min={1}
-                max={8}
+                max={16}
                 step={1}
                 value={specDraftNMax}
                 onChange={(e) => setSpecDraftNMax(parseInt(e.target.value, 10))}
@@ -238,6 +293,29 @@ export function TextLlmOffloadSpecControls({
         </summary>
 
         <div className="space-y-3 pt-3">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-zinc-200 block">
+              Multimodal Vision Projector (--mmproj)
+            </label>
+            <select
+              value={mmprojPath}
+              onChange={(e) => setMmprojPath(e.target.value)}
+              className="w-full bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-white/40 cursor-pointer"
+            >
+              <option value="">Auto-detect companion mmproj (Recommended)</option>
+              <option value="none">Disabled (Text &amp; Code Only)</option>
+              {availableMmprojs.map((proj) => {
+                const val = proj.path || proj.id;
+                const label = proj.relative_path || proj.name || proj.id;
+                return (
+                  <option key={val} value={val}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-zinc-200 block">
               External Engram / PLE Shard (--ple)

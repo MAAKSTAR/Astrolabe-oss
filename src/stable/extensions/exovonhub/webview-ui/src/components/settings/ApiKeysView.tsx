@@ -142,7 +142,9 @@ export const ApiKeysView: React.FC<ApiKeysViewProps> = ({ vscodeApi, daemonRunni
     setTimeout(() => setCopiedText(null), 2000);
   };
 
-  const activeApiKey = createdKeySecret || (keys[0]?.prefix ? `${keys[0].prefix.replace('...', '')}your_key_secret` : 'sk-astro-your_api_key_here');
+  // Never fabricate a fake key concatenation from a truncated prefix
+  const activeApiKey = createdKeySecret || '<YOUR_API_KEY>';
+  const envExportPlaceholder = createdKeySecret || '$OPENAI_API_KEY';
 
   // Build model options
   const modelOptions = useMemo(() => {
@@ -208,9 +210,9 @@ console.log(data.choices[0].message.content);`;
   }, [activeLang, selectedModel, activeApiKey]);
 
   return (
-    <div className="w-full space-y-6 text-zinc-200 animate-in fade-in duration-200">
+    <div className="w-full max-w-4xl space-y-9 text-zinc-200 animate-in fade-in duration-200">
       {!daemonRunning && (
-        <div className="p-3.5 bg-amber-500/10 border border-amber-500/20 rounded-xl flex items-center gap-3 text-amber-300 text-xs">
+        <div className="px-3.5 py-2.5 bg-amber-500/10 rounded-md flex items-center gap-2.5 text-amber-300 text-xs">
           <svg className="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
           </svg>
@@ -219,125 +221,125 @@ console.log(data.choices[0].message.content);`;
       )}
 
       {/* 1. Get your API key */}
-      <div className="bg-[#141416] border border-white/5 rounded-2xl p-5 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/5">
+      <section className="space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/[0.07]">
           <div>
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <span className="w-5 h-5 rounded-full bg-white/10 text-[11px] flex items-center justify-center font-mono">1</span>
+            <h3 className="text-sm font-medium text-zinc-100 flex items-center gap-2">
+              <span className="text-[11px] font-mono text-zinc-500">01</span>
               Get your API key
             </h3>
-            <p className="text-xs text-zinc-400 mt-1">
-              Create an API key from your Astrolabe dashboard and set it as an environment variable:
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Create a bearer key and export it in your environment:
             </p>
           </div>
           <button
             type="button"
             onClick={() => { setCreateModalOpen(true); setCreatedKeySecret(null); }}
-            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-semibold shadow transition-all cursor-pointer flex items-center gap-1.5 shrink-0"
+            className="px-3.5 py-1.5 bg-emerald-500/90 hover:bg-emerald-400 text-zinc-950 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 shrink-0"
           >
             <span>+</span> Create API Key
           </button>
         </div>
 
-        <div className="bg-zinc-950 rounded-xl border border-white/10 p-3.5 flex items-center justify-between font-mono text-xs text-zinc-300">
-          <div className="truncate pr-4">
+        <div className="bg-white/[0.04] rounded-md px-3.5 py-3 flex items-center justify-between font-mono text-xs text-zinc-200 border border-white/[0.06]">
+          <div className="truncate pr-4 select-all">
             <span className="text-zinc-500 select-none">$ </span>
-            <span className="text-emerald-400">export </span>
-            <span>OPENAI_BASE_URL=&quot;{GATEWAY_URL}&quot; && </span>
-            <span className="text-emerald-400">export </span>
-            <span>OPENAI_API_KEY=&quot;{activeApiKey}&quot;</span>
+            <span className="text-emerald-400/90">export </span>
+            <span>OPENAI_BASE_URL=&quot;{GATEWAY_URL}&quot; &amp;&amp; </span>
+            <span className="text-emerald-400/90">export </span>
+            <span>OPENAI_API_KEY=&quot;{envExportPlaceholder}&quot;</span>
           </div>
           <button
-            onClick={() => copyToClipboard(`export OPENAI_BASE_URL="${GATEWAY_URL}"\nexport OPENAI_API_KEY="${activeApiKey}"`, 'env_copy')}
-            className="shrink-0 px-2.5 py-1 text-xs text-zinc-400 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg border border-white/10 transition-colors cursor-pointer"
+            onClick={() => copyToClipboard(`export OPENAI_BASE_URL="${GATEWAY_URL}"\nexport OPENAI_API_KEY="${envExportPlaceholder}"`, 'env_copy')}
+            className="shrink-0 px-2.5 py-1 text-[11px] text-zinc-400 hover:text-white hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
           >
-            {copiedText === 'env_copy' ? 'Copied!' : 'Copy'}
+            {copiedText === 'env_copy' ? 'Copied' : 'Copy'}
           </button>
         </div>
-      </div>
+      </section>
 
       {/* 2. Drop-in Code Snippets */}
-      <div className="bg-[#141416] border border-white/5 rounded-2xl p-5 sm:p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-white/5">
+      <section className="space-y-3.5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/[0.07]">
           <div>
-            <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-              <span className="w-5 h-5 rounded-full bg-white/10 text-[11px] flex items-center justify-center font-mono">2</span>
+            <h3 className="text-sm font-medium text-zinc-100 flex items-center gap-2">
+              <span className="text-[11px] font-mono text-zinc-500">02</span>
               Chat completion
             </h3>
-            <p className="text-xs text-zinc-400 mt-1">
-              Use standard OpenAI-compatible requests with <span className="font-mono text-zinc-200">{selectedModel}</span>:
+            <p className="text-xs text-zinc-400 mt-0.5">
+              OpenAI-compatible requests targeting <span className="font-mono text-zinc-200">{selectedModel}</span>
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <select
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              className="bg-zinc-950 text-zinc-200 border border-white/10 rounded-xl px-3 py-1.5 text-xs focus:outline-none focus:border-white/30 cursor-pointer max-w-[240px] truncate"
-            >
-              {modelOptions.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
+          <select
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            className="bg-white/[0.05] text-zinc-200 border border-white/[0.09] rounded-md px-3 py-1.5 text-xs focus:outline-none focus:border-white/25 cursor-pointer max-w-[260px] truncate"
+          >
+            {modelOptions.map((opt) => (
+              <option key={opt.value} value={opt.value} className="bg-[#232327]">
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
-        {/* Code Box */}
-        <div className="bg-zinc-950 rounded-xl border border-white/10 overflow-hidden">
-          <div className="px-4 py-2 bg-white/[0.02] border-b border-white/10 flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
+        {/* Soft elevated code panel */}
+        <div className="bg-white/[0.03] rounded-md border border-white/[0.06] overflow-hidden">
+          <div className="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between">
+            <div className="flex items-center gap-1">
               {(['python', 'typescript', 'curl'] as const).map((lang) => (
                 <button
                   key={lang}
                   onClick={() => setActiveLang(lang)}
-                  className={`text-xs px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+                  className={`text-xs px-2.5 py-1 rounded transition-colors cursor-pointer ${
                     activeLang === lang
-                      ? 'bg-white/15 text-white font-semibold shadow-xs'
+                      ? 'bg-white/[0.12] text-white font-medium'
                       : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  {lang === 'python' ? 'Python' : lang === 'typescript' ? 'TypeScript (fetch)' : 'cURL'}
+                  {lang === 'python' ? 'Python' : lang === 'typescript' ? 'TypeScript' : 'cURL'}
                 </button>
               ))}
             </div>
             <button
               onClick={() => copyToClipboard(generatedCode, 'code_copy')}
-              className="px-2.5 py-1 text-xs text-zinc-400 hover:text-white bg-white/5 hover:bg-white/10 rounded-lg border border-white/10 transition-colors cursor-pointer"
+              className="px-2.5 py-1 text-[11px] text-zinc-400 hover:text-white hover:bg-white/[0.08] rounded transition-colors cursor-pointer"
             >
-              {copiedText === 'code_copy' ? 'Copied!' : 'Copy'}
+              {copiedText === 'code_copy' ? 'Copied' : 'Copy'}
             </button>
           </div>
 
-          <pre className="p-4 text-xs font-mono text-zinc-300 overflow-x-auto leading-relaxed whitespace-pre select-all">
+          <pre className="p-4 text-xs font-mono text-zinc-200 overflow-x-auto leading-relaxed whitespace-pre select-all">
             {generatedCode}
           </pre>
         </div>
-      </div>
+      </section>
 
       {/* Endpoint Info */}
-      <div className="bg-[#141416] border border-white/5 rounded-2xl p-5 space-y-1.5">
-        <div className="text-xs font-bold text-white uppercase tracking-wider">Endpoint</div>
+      <section className="space-y-1 pb-4 border-b border-white/[0.07]">
+        <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">Endpoint</div>
         <p className="text-xs text-zinc-400 leading-relaxed">
-          OpenAI-compatible local gateway listening on <span className="font-mono text-zinc-300">{GATEWAY_URL}</span>. Supports streaming via SSE, tool calling, and dynamic model swapping on incoming requests.
+          OpenAI-compatible local gateway on <span className="font-mono text-zinc-200">{GATEWAY_URL}</span>. Supports SSE streaming, tool calling, and dynamic model swapping.
         </p>
-      </div>
+      </section>
 
       {/* Active API Keys Table & Security */}
-      <div className="bg-[#141416] border border-white/5 rounded-2xl overflow-hidden">
-        <div className="p-5 border-b border-white/5 flex items-center justify-between">
+      <section className="space-y-3">
+        <div className="pb-3 border-b border-white/[0.07] flex items-center justify-between gap-3">
           <div>
-            <h4 className="text-sm font-semibold text-white">Active API Keys ({keys.length})</h4>
-            <p className="text-xs text-zinc-500 mt-0.5">Manage existing keys and bearer token authorization.</p>
+            <h4 className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">
+              Active API Keys ({keys.length})
+            </h4>
+            <p className="text-xs text-zinc-500 mt-0.5">Manage bearer tokens and authorization policy.</p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
             <button
               onClick={() => handleToggleAuth(!authRequired)}
-              className={`text-xs font-semibold px-3 py-1.5 rounded-xl border transition-all cursor-pointer ${
+              className={`text-xs font-medium px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
                 authRequired
-                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                  : 'bg-zinc-800 text-zinc-400 border-white/10 hover:text-white'
+                  ? 'bg-emerald-500/15 text-emerald-300'
+                  : 'bg-white/[0.05] text-zinc-400 hover:text-zinc-200'
               }`}
             >
               Auth: {authRequired ? 'Enforced' : 'Optional'}
@@ -349,29 +351,26 @@ console.log(data.choices[0].message.content);`;
         </div>
 
         {keys.length === 0 ? (
-          <div className="p-8 text-center space-y-2">
-            <p className="text-xs text-zinc-400">No API keys created yet.</p>
-            <p className="text-[11px] text-zinc-500">Click &quot;Create API Key&quot; above to generate your bearer token.</p>
-          </div>
+          <p className="py-5 text-xs text-zinc-500">
+            No API keys created yet. Click &quot;Create API Key&quot; above to generate a bearer token.
+          </p>
         ) : (
-          <div className="divide-y divide-white/5">
+          <div className="divide-y divide-white/[0.06]">
             {keys.map((k) => (
-              <div key={k.id} className="p-4 flex items-center justify-between hover:bg-white/[0.02] transition-colors">
-                <div className="space-y-1">
+              <div key={k.id} className="py-3 flex items-center justify-between hover:bg-white/[0.02] px-1 rounded transition-colors">
+                <div className="space-y-0.5">
                   <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-white">{k.label}</span>
-                    <span className="text-[10px] px-2 py-0.5 rounded font-mono bg-zinc-900 text-zinc-300 border border-white/5">
-                      {k.prefix}
-                    </span>
+                    <span className="text-xs font-medium text-zinc-100">{k.label}</span>
+                    <span className="text-[11px] font-mono text-zinc-400">{k.prefix}</span>
                   </div>
-                  <div className="text-[10px] text-zinc-500 flex items-center gap-3">
-                    <span>Created: {new Date(k.created_at * 1000).toLocaleDateString()}</span>
-                    <span>Last used: {k.last_used_at ? new Date(k.last_used_at * 1000).toLocaleTimeString() : 'Never'}</span>
+                  <div className="text-[11px] text-zinc-500 flex items-center gap-3">
+                    <span>Created {new Date(k.created_at * 1000).toLocaleDateString()}</span>
+                    <span>Last used {k.last_used_at ? new Date(k.last_used_at * 1000).toLocaleTimeString() : 'never'}</span>
                   </div>
                 </div>
                 <button
                   onClick={() => handleRevokeKey(k.id)}
-                  className="px-3 py-1 text-xs text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-lg border border-rose-500/20 transition-all cursor-pointer"
+                  className="px-2.5 py-1 text-xs text-rose-400/90 hover:text-rose-300 hover:bg-rose-500/10 rounded-md transition-colors cursor-pointer"
                 >
                   Revoke
                 </button>
@@ -379,40 +378,40 @@ console.log(data.choices[0].message.content);`;
             ))}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Modal: Create Key */}
       {createModalOpen && (
-        <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-[999] animate-in fade-in">
-          <div className="bg-[#18181b] border border-white/10 rounded-2xl p-6 w-full max-w-md space-y-4 shadow-2xl">
-            <h3 className="text-sm font-bold text-white">Create API Key</h3>
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4 z-[999] animate-in fade-in">
+          <div className="bg-[#232327] border border-white/[0.10] rounded-xl p-5 w-full max-w-md space-y-4 shadow-2xl">
+            <h3 className="text-sm font-semibold text-white">Create API Key</h3>
             {!createdKeySecret ? (
               <div className="space-y-4">
                 <p className="text-xs text-zinc-400">
-                  Enter a label for this key to identify it:
+                  Enter a label to identify this key:
                 </p>
                 <input
                   type="text"
-                  placeholder="e.g. My Client Key"
+                  placeholder="e.g. Local CLI Client"
                   value={newKeyLabel}
                   onChange={(e) => setNewKeyLabel(e.target.value)}
-                  className="w-full bg-zinc-950 border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-white/30"
+                  className="w-full bg-white/[0.05] border border-white/[0.10] rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-white/30"
                   autoFocus
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') handleCreateKey();
                   }}
                 />
-                <div className="flex items-center justify-end gap-2 pt-2">
+                <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     onClick={() => setCreateModalOpen(false)}
-                    className="px-3.5 py-2 rounded-xl text-xs text-zinc-400 hover:text-white transition-colors"
+                    className="px-3 py-1.5 rounded-md text-xs text-zinc-400 hover:text-white transition-colors"
                   >
                     Cancel
                   </button>
                   <button
                     onClick={handleCreateKey}
                     disabled={loading}
-                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold transition-all cursor-pointer"
+                    className="px-3.5 py-1.5 bg-emerald-500/90 hover:bg-emerald-400 disabled:opacity-50 text-zinc-950 rounded-md text-xs font-semibold transition-colors cursor-pointer"
                   >
                     {loading ? 'Creating...' : 'Create'}
                   </button>
@@ -420,25 +419,25 @@ console.log(data.choices[0].message.content);`;
               </div>
             ) : (
               <div className="space-y-4">
-                <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-xs text-emerald-300 leading-relaxed">
-                  <strong>Key Generated!</strong> Copy your key now; it will never be displayed again.
+                <div className="p-3 bg-emerald-500/10 rounded-md text-xs text-emerald-300 leading-relaxed">
+                  <strong>Key generated.</strong> Copy it now — it will not be shown again.
                 </div>
-                <div className="bg-zinc-950 p-3.5 rounded-xl border border-white/10 font-mono text-xs text-emerald-400 break-all select-all flex items-center justify-between gap-2">
+                <div className="bg-white/[0.05] p-3 rounded-md border border-white/[0.08] font-mono text-xs text-emerald-300 break-all select-all flex items-center justify-between gap-2">
                   <span>{createdKeySecret}</span>
                   <button
                     onClick={() => copyToClipboard(createdKeySecret, 'modal_key')}
-                    className="shrink-0 px-2.5 py-1 bg-white/10 hover:bg-white/20 text-white rounded-lg text-xs"
+                    className="shrink-0 px-2.5 py-1 bg-white/[0.10] hover:bg-white/[0.16] text-white rounded text-xs"
                   >
-                    {copiedText === 'modal_key' ? 'Copied!' : 'Copy'}
+                    {copiedText === 'modal_key' ? 'Copied' : 'Copy'}
                   </button>
                 </div>
-                <div className="flex justify-end pt-2">
+                <div className="flex justify-end pt-1">
                   <button
                     onClick={() => {
                       setCreateModalOpen(false);
                       setCreatedKeySecret(null);
                     }}
-                    className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                    className="px-3.5 py-1.5 bg-white/[0.10] hover:bg-white/[0.16] text-white rounded-md text-xs font-medium transition-colors cursor-pointer"
                   >
                     Done
                   </button>

@@ -1,14 +1,19 @@
 import * as childProcess from 'child_process';
 import * as vscode from 'vscode';
+import { classifyCommandSafety } from './commandSafety';
 
 export interface TerminalToolsInterface {
   runCommand(command: string, waitSeconds?: number): Promise<string>;
   sendTerminalInput?(processId: string, input: string, waitSeconds?: number): Promise<string>;
   checkTerminalStatus?(processId: string, waitSeconds?: number): Promise<string>;
+  killProcess?(targetId: string): Promise<string>;
+  setTimer?(seconds: number, label?: string): Promise<string>;
+  cancelTimer?(timerId: string): Promise<string>;
   dispose?(): void;
 }
 
 interface ActiveTerminalProcess {
+  command: string;
   process: childProcess.ChildProcess;
   stdout: string;
   stderr: string;
@@ -20,6 +25,14 @@ interface ActiveTerminalProcess {
   errorMessage?: string;
 }
 
+interface ActiveTimer {
+  timerId: string;
+  label: string;
+  startedAt: number;
+  timeoutId: NodeJS.Timeout;
+  cancel: (reason: string) => void;
+}
+
 const DEFAULT_RUN_WAIT_MS = 45_000;
 const DEFAULT_STATUS_WAIT_MS = 30_000;
 const DEFAULT_INPUT_WAIT_MS = 15_000;
@@ -27,20 +40,6 @@ const HARD_PROCESS_TIMEOUT_MS = 600_000;
 const INTERACTIVE_IDLE_MS = 2_500;
 const MAX_OUTPUT_CHARS = 50_000;
 const MAX_COMPLETED_CACHE = 20;
-
-const BLOCKED_PATTERNS: RegExp[] = [
-  /^\s*rm\s+-r.*f/i,
-  /^\s*rm\s+.*-r.*f/i,
-  /^\s*rm\s+.*\/\s*$/i,
-  /^\s*rm\s+.*\/\*\s*$/i,
-  /^\s*rm\s+.*node_modules/i,
-  /^\s*mkfs/i,
-  /^\s*dd\s+/i,
-  /^\s*>.*\/dev\/(sda|hda|nvme)/i,
-  /^\s*mv\s+.*\/dev\/null/i,
-  /^\s*chmod\s+-R\s+777\s+\//i,
-  /^\s*chown\s+-R\s+.*:\s*\//i,
-];
 
 function clampWaitMs(waitSeconds: unknown, defaultMs: number, minMs = 2_000, maxMs = 300_000): number {
   const num = Number(waitSeconds);
@@ -73,13 +72,22 @@ export class TerminalTools implements TerminalToolsInterface {
   private workspaceRoot: string;
   private targetRoot: string;
   private approvalCallback: (command: string) => Promise<boolean>;
+  private isAutoMode: () => boolean;
   private activeProcesses: Map<string, ActiveTerminalProcess> = new Map();
+  private activeTimers: Map<string, ActiveTimer> = new Map();
   private completedResults: Map<string, string> = new Map();
+  private disposed = false;
 
-  constructor(approvalCallback: (command: string) => Promise<boolean>) {
+  constructor(
+    approvalCallback: (command: string) => Promise<boolean>,
+    isAutoMode?: () => boolean,
+  ) {
     this.workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
     this.targetRoot = this.workspaceRoot;
     this.approvalCallback = approvalCallback;
+    this.isAutoMode =
+      isAutoMode ??
+      (() => Boolean(vscode.workspace?.getConfiguration?.('exovonhub')?.get?.('autonomousMode')));
   }
 
   public setTargetRoot(rootPath: string) {
@@ -87,6 +95,12 @@ export class TerminalTools implements TerminalToolsInterface {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    for (const [, timerEntry] of this.activeTimers) {
+      clearTimeout(timerEntry.timeoutId);
+      timerEntry.cancel('cancelled');
+    }
+    this.activeTimers.clear();
     for (const [, entry] of this.activeProcesses) {
       clearTimeout(entry.hardTimeoutId);
       try {
@@ -259,23 +273,29 @@ export class TerminalTools implements TerminalToolsInterface {
         return 'Error: No open workspace folder found. There is currently no open project folder in Astrolabe. Please tell the user to open a workspace folder using "Open Folder" (or File > Open Folder). Terminal commands cannot execute without a workspace.';
       }
 
-      for (const pattern of BLOCKED_PATTERNS) {
-        if (pattern.test(command)) {
-          return JSON.stringify(
-            {
-              success: false,
-              error: 'Command blocked for security reasons.',
-              suggestion: 'Destructive commands (like rm -rf) are strictly prohibited. Please perform this action manually if absolutely necessary.',
-            },
-            null,
-            2,
-          );
-        }
+      const safety = classifyCommandSafety(command);
+      if (safety.level === 'blocked') {
+        return JSON.stringify(
+          {
+            success: false,
+            error: 'Command blocked for security reasons.',
+            reason: safety.reason || 'Destructive command is strictly prohibited.',
+            suggestion: 'Destructive commands are blocked. Ask the user to run this manually if genuinely intended.',
+          },
+          null,
+          2,
+        );
       }
 
-      const isApproved = await this.approvalCallback(command);
-      if (!isApproved) {
-        return 'Error: Command execution rejected by user.';
+      const autoApproveSafe = safety.level === 'safe' && this.isAutoMode();
+      if (!autoApproveSafe) {
+        const isApproved = await this.approvalCallback(command);
+        if (this.disposed) {
+          throw new Error('AbortError: Agent execution cancelled while awaiting command approval.');
+        }
+        if (!isApproved) {
+          return 'Error: Command execution rejected by user.';
+        }
       }
 
       const child = childProcess.spawn(command, {
@@ -290,6 +310,7 @@ export class TerminalTools implements TerminalToolsInterface {
 
       const processId = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const entry: ActiveTerminalProcess = {
+        command,
         process: child,
         stdout: '',
         stderr: '',
@@ -348,6 +369,9 @@ export class TerminalTools implements TerminalToolsInterface {
         clampWaitMs(waitSeconds, DEFAULT_RUN_WAIT_MS),
       );
     } catch (error: any) {
+      if (this.disposed || /AbortError/i.test(String(error?.message || ''))) {
+        throw error;
+      }
       return `Error executing command: ${error.message}`;
     }
   }
@@ -372,6 +396,144 @@ export class TerminalTools implements TerminalToolsInterface {
       processId,
       active,
       clampWaitMs(waitSeconds, DEFAULT_STATUS_WAIT_MS),
+    );
+  }
+
+  /**
+   * Terminates a started terminal process (SIGTERM -> SIGKILL) or cancels an active timer.
+   */
+  public async killProcess(targetId: string): Promise<string> {
+    const cleanId = String(targetId || '').trim();
+    if (!cleanId) {
+      return 'Error: processId (or timerId) is required.';
+    }
+
+    if (this.activeTimers.has(cleanId)) {
+      return this.cancelTimer(cleanId);
+    }
+
+    const active = this.activeProcesses.get(cleanId);
+    if (!active) {
+      if (this.completedResults.has(cleanId)) {
+        return JSON.stringify({ status: 'already_exited', processId: cleanId }, null, 2);
+      }
+      return JSON.stringify(
+        {
+          status: 'not_found',
+          processId: cleanId,
+          activeProcessIds: Array.from(this.activeProcesses.keys()),
+          activeTimerIds: Array.from(this.activeTimers.keys()),
+        },
+        null,
+        2,
+      );
+    }
+
+    const elapsedSeconds = Math.round(((Date.now() - active.startedAt) / 1000) * 10) / 10;
+    clearTimeout(active.hardTimeoutId);
+    try {
+      active.process.kill('SIGTERM');
+      setTimeout(() => {
+        if (!active.closed) {
+          try {
+            active.process.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
+      }, 1500);
+    } catch {
+      // ignore already-exited errors
+    }
+    active.closed = true;
+    this.activeProcesses.delete(cleanId);
+    const payload = JSON.stringify(
+      {
+        status: 'killed',
+        processId: cleanId,
+        command: active.command,
+        elapsedSeconds,
+      },
+      null,
+      2,
+    );
+    this.recordCompletedResult(cleanId, payload);
+    return payload;
+  }
+
+  /**
+   * Cancellable delay timer (`1..300` seconds) for waiting cleanly on background servers/tasks.
+   */
+  public async setTimer(seconds: number, label?: string): Promise<string> {
+    const numeric = Number(seconds);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      return 'Error: seconds must be a positive number (1..300).';
+    }
+    const clampedSec = Math.min(300, Math.max(1, numeric));
+    const timerId = `timer_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const cleanLabel = String(label || 'Wait timer').trim();
+    const startedAt = Date.now();
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (status: 'elapsed' | 'cancelled') => {
+        if (settled) return;
+        settled = true;
+        this.activeTimers.delete(timerId);
+        const elapsedSeconds = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
+        resolve(
+          JSON.stringify(
+            {
+              status,
+              timerId,
+              label: cleanLabel,
+              requestedSeconds: clampedSec,
+              elapsedSeconds,
+            },
+            null,
+            2,
+          ),
+        );
+      };
+
+      const timeoutId = setTimeout(() => finish('elapsed'), Math.round(clampedSec * 1000));
+      this.activeTimers.set(timerId, {
+        timerId,
+        label: cleanLabel,
+        startedAt,
+        timeoutId,
+        cancel: () => finish('cancelled'),
+      });
+    });
+  }
+
+  /**
+   * Cancels an active timer started by `setTimer`.
+   */
+  public async cancelTimer(timerId: string): Promise<string> {
+    const cleanId = String(timerId || '').trim();
+    const entry = this.activeTimers.get(cleanId);
+    if (!entry) {
+      return JSON.stringify(
+        {
+          status: 'not_found',
+          timerId: cleanId,
+          activeTimerIds: Array.from(this.activeTimers.keys()),
+        },
+        null,
+        2,
+      );
+    }
+    clearTimeout(entry.timeoutId);
+    entry.cancel('cancelled');
+    return JSON.stringify(
+      {
+        status: 'cancelled',
+        timerId: cleanId,
+        label: entry.label,
+      },
+      null,
+      2,
     );
   }
 

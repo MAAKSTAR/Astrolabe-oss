@@ -45,7 +45,32 @@ export interface SkillCatalogSnapshot {
   agentsMdDocs: AgentsMdDoc[];
 }
 
+export interface DiscoverSkillsOptions {
+  builtinSkillsDir?: string | null;
+}
+
 const MAX_SKILL_BODY_CHARS = 12000;
+
+/**
+ * Resolves the bundled built-in `skills/` directory across both webpack (`dist/`)
+ * and TypeScript/Vitest (`src/agent/` or `out/agent/`) layouts.
+ */
+export function resolveBuiltinSkillsDir(): string | null {
+  const candidates = [
+    path.resolve(__dirname, '..', 'skills'),
+    path.resolve(__dirname, '..', '..', 'skills'),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return dir;
+      }
+    } catch {
+      // Ignore inaccessible candidate directory
+    }
+  }
+  return null;
+}
 
 function toDiscoveredSkill(params: {
   fallbackName: string;
@@ -85,8 +110,17 @@ function toDiscoveredSkill(params: {
 
 export function discoverSkillsSnapshot(
   workspaceRoot?: string,
-  homeDir: string = os.homedir(),
+  homeDir?: string,
+  options?: DiscoverSkillsOptions,
 ): SkillCatalogSnapshot {
+  const resolvedHomeDir = homeDir ?? os.homedir();
+  const builtinDir =
+    options?.builtinSkillsDir !== undefined
+      ? options.builtinSkillsDir
+      : homeDir === undefined
+        ? resolveBuiltinSkillsDir()
+        : null;
+
   const skills: DiscoveredSkill[] = [];
   const seenIds = new Set<string>();
   const visitedDirs = new Set<string>();
@@ -101,11 +135,14 @@ export function discoverSkillsSnapshot(
     );
   }
   scanRoots.push(
-    { dir: path.join(homeDir, '.exovon', 'skills'), scope: 'user', label: '~/.exovon/skills', allowFlatMd: true },
-    { dir: path.join(homeDir, '.astrolabe', 'skills'), scope: 'user', label: '~/.astrolabe/skills', allowFlatMd: true },
-    { dir: path.join(homeDir, '.agents', 'skills'), scope: 'user', label: '~/.agents/skills', allowFlatMd: false },
-    { dir: path.join(homeDir, '.claude', 'skills'), scope: 'user', label: '~/.claude/skills', allowFlatMd: false },
+    { dir: path.join(resolvedHomeDir, '.exovon', 'skills'), scope: 'user', label: '~/.exovon/skills', allowFlatMd: true },
+    { dir: path.join(resolvedHomeDir, '.astrolabe', 'skills'), scope: 'user', label: '~/.astrolabe/skills', allowFlatMd: true },
+    { dir: path.join(resolvedHomeDir, '.agents', 'skills'), scope: 'user', label: '~/.agents/skills', allowFlatMd: false },
+    { dir: path.join(resolvedHomeDir, '.claude', 'skills'), scope: 'user', label: '~/.claude/skills', allowFlatMd: false },
   );
+  if (builtinDir) {
+    scanRoots.push({ dir: builtinDir, scope: 'user', label: 'astrolabe/skills', allowFlatMd: false });
+  }
 
   for (const root of scanRoots) {
     try {
@@ -173,8 +210,8 @@ export function discoverSkillsSnapshot(
     );
   }
   agentCandidates.push(
-    { filePath: path.join(homeDir, '.exovon', 'AGENTS.md'), scope: 'user', rel: '~/.exovon/AGENTS.md' },
-    { filePath: path.join(homeDir, '.agents', 'AGENTS.md'), scope: 'user', rel: '~/.agents/AGENTS.md' },
+    { filePath: path.join(resolvedHomeDir, '.exovon', 'AGENTS.md'), scope: 'user', rel: '~/.exovon/AGENTS.md' },
+    { filePath: path.join(resolvedHomeDir, '.agents', 'AGENTS.md'), scope: 'user', rel: '~/.agents/AGENTS.md' },
   );
 
   for (const cand of agentCandidates) {

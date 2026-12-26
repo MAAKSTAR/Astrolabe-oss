@@ -44,6 +44,7 @@ pub fn normalize_component_role(raw: &str) -> Option<&'static str> {
         "mmproj" | "projector" | "vision_projector" => Some("mmproj"),
         "lora" | "loras" => Some("loras"),
         "ple" | "engram" | "engrams" => Some("ple"),
+        "draft" | "drafts" | "drafter" | "dflash" | "dflash2" => Some("draft"),
         _ => None,
     }
 }
@@ -96,6 +97,13 @@ pub fn infer_component_role(name_or_path: &str, arch: &str) -> &'static str {
         || lower.contains("\\ple\\")
     {
         return "ple";
+    }
+    if fname.contains("dflash")
+        || fname.contains("eagle3")
+        || lower.contains("/draft/")
+        || lower.contains("\\draft\\")
+    {
+        return "draft";
     }
     if fname.contains("mmproj") || lower.contains("/mmproj/") || lower.contains("\\mmproj\\") {
         return "mmproj";
@@ -173,6 +181,10 @@ fn has_component_marker(name_or_path: &str, arch: &str) -> bool {
         || lower.contains("/ple/")
         || lower.contains("\\ple\\")
         || fname.contains("lora")
+        || fname.contains("dflash")
+        || fname.contains("eagle3")
+        || lower.contains("/draft/")
+        || lower.contains("\\draft\\")
         || lower.contains("/components/")
         || lower.contains("\\components\\")
 }
@@ -940,6 +952,8 @@ fn get_cached_model_metadata(path: &Path, size: u64, mtime: std::time::SystemTim
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     let meta = if ext == "gguf" {
         inspect_gguf_metadata(path)
+    } else if ext == "weights" {
+        crate::models_fv51::inspect_fv51_metadata(path)
     } else {
         inspect_safetensors_metadata(path)
     };
@@ -951,7 +965,7 @@ fn get_cached_model_metadata(path: &Path, size: u64, mtime: std::time::SystemTim
 
 pub fn get_cached_reasoning_capabilities(path: &Path) -> Option<crate::reasoning::ReasoningCapabilities> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "gguf" {
+    if ext == "gguf" || ext == "weights" {
         if let Ok(stat) = std::fs::metadata(path) {
             let mtime = stat.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
             return get_cached_model_metadata(path, stat.len(), mtime).reasoning_capabilities;
@@ -1143,7 +1157,9 @@ pub fn find_gguf_files_recursive(
                     continue;
                 }
                 find_gguf_files_recursive(root, &path, models, manifest, depth + 1);
-            } else if path.extension().map(|e| e == "gguf" || e == "gguf_file" || e == "safetensors" || e == "sft").unwrap_or(false) {
+            } else if path.extension().map(|e| e == "gguf" || e == "gguf_file" || e == "safetensors" || e == "sft").unwrap_or(false)
+                || crate::models_fv51::is_fv51_file(&path)
+            {
                 // Incomplete download guard: if an aria2 control file exists, or incomplete extension, skip!
                 let aria2_companion = PathBuf::from(format!("{}.aria2", path.display()));
                 if aria2_companion.exists() || fname.ends_with(".part") || fname.ends_with(".tmp") || fname.ends_with(".crdownload") {
@@ -1172,6 +1188,8 @@ pub fn find_gguf_files_recursive(
                         "gguf"
                     } else if ext == "gguf_file" {
                         "gguf_file"
+                    } else if ext == "weights" {
+                        "fv51"
                     } else {
                         "safetensors"
                     };

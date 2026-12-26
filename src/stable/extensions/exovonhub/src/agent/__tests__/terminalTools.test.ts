@@ -39,4 +39,69 @@ describe('TerminalTools event-driven waiting', () => {
     expect(secondParsed.stdout).toContain('finished-later');
     term.dispose();
   }, 15000);
+
+  it('supports killProcess on background commands', async () => {
+    const term = new TerminalTools(async () => true);
+    const started = JSON.parse(await term.runCommand('node -e "setInterval(() => {}, 1000)"', 2));
+    expect(started.status).toBe('running');
+    const killed = JSON.parse(await term.killProcess(started.processId));
+    expect(killed.status).toBe('killed');
+    expect(killed.processId).toBe(started.processId);
+    term.dispose();
+  }, 15000);
+
+  it('supports setTimer and cancelTimer', async () => {
+    const term = new TerminalTools(async () => true);
+    const quick = JSON.parse(await term.setTimer(1, 'short-wait'));
+    expect(quick.status).toBe('elapsed');
+    expect(quick.label).toBe('short-wait');
+
+    const longTimerPromise = term.setTimer(30, 'cancellable');
+    await new Promise((r) => setTimeout(r, 40));
+    const probe = JSON.parse(await term.cancelTimer('probe-id'));
+    expect(probe.status).toBe('not_found');
+    expect(probe.activeTimerIds.length).toBe(1);
+
+    const activeId = probe.activeTimerIds[0];
+    const cancelled = JSON.parse(await term.cancelTimer(activeId));
+    expect(cancelled.status).toBe('cancelled');
+    const awaited = JSON.parse(await longTimerPromise);
+    expect(awaited.status).toBe('cancelled');
+    term.dispose();
+  }, 15000);
+
+  it('auto-runs safe commands in Safe Auto mode, prompts on sensitive, and blocks destructive', async () => {
+    const approvalCalls: string[] = [];
+    const term = new TerminalTools(
+      async (cmd) => {
+        approvalCalls.push(cmd);
+        return false;
+      },
+      () => true,
+    );
+
+    const safeRes = JSON.parse(await term.runCommand('node -e "console.log(42)"', 5));
+    expect(safeRes.status).toBe('success');
+    expect(safeRes.stdout).toContain('42');
+    expect(approvalCalls).toHaveLength(0);
+
+    const sensitiveRes = await term.runCommand('git reset --hard HEAD');
+    expect(approvalCalls).toEqual(['git reset --hard HEAD']);
+    expect(sensitiveRes).toContain('rejected by user');
+
+    const blockedRes = JSON.parse(await term.runCommand('rm -rf /'));
+    expect(blockedRes.error).toContain('blocked');
+    expect(approvalCalls).toHaveLength(1);
+    term.dispose();
+  }, 15000);
+
+  it('throws AbortError instead of false rejection when disposed while awaiting approval', async () => {
+    const term = new TerminalTools(
+      () => new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 200)),
+      () => false,
+    );
+    const pending = term.runCommand('rm -i foo.txt');
+    setTimeout(() => term.dispose(), 20);
+    await expect(pending).rejects.toThrow(/AbortError/);
+  });
 });

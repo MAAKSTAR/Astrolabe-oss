@@ -24,16 +24,22 @@ export interface TextLlmTuningSectionProps {
     format?: string;
   };
   availablePleTables: PleTableOption[];
+  availableMmprojs: PleTableOption[];
+  availableDraftModels?: PleTableOption[];
   lazyMode: 'auto' | 'on' | 'off';
   setLazyMode: (val: 'auto' | 'on' | 'off') => void;
   offloadPleToCpu: boolean;
   setOffloadPleToCpu: (val: boolean) => void;
   plePath: string;
   setPlePath: (val: string) => void;
+  mmprojPath: string;
+  setMmprojPath: (val: string) => void;
   overrideTensor: string;
   setOverrideTensor: (val: string) => void;
   speculativeType: string;
   setSpeculativeType: (val: string) => void;
+  specDraftModel?: string;
+  setSpecDraftModel?: (val: string) => void;
   specDraftNMax: number;
   setSpecDraftNMax: (val: number) => void;
   specDraftNMin: number;
@@ -376,16 +382,22 @@ export function TextLlmTuningSection(props: TextLlmTuningSectionProps) {
           setUseMmap={props.setUseMmap}
           setFlashAttn={props.setFlashAttn}
           availablePleTables={props.availablePleTables}
+          availableMmprojs={props.availableMmprojs}
+          availableDraftModels={props.availableDraftModels}
           lazyMode={props.lazyMode}
           setLazyMode={props.setLazyMode}
           offloadPleToCpu={props.offloadPleToCpu}
           setOffloadPleToCpu={props.setOffloadPleToCpu}
           plePath={props.plePath}
           setPlePath={props.setPlePath}
+          mmprojPath={props.mmprojPath}
+          setMmprojPath={props.setMmprojPath}
           overrideTensor={props.overrideTensor}
           setOverrideTensor={props.setOverrideTensor}
           speculativeType={props.speculativeType}
           setSpeculativeType={props.setSpeculativeType}
+          specDraftModel={props.specDraftModel}
+          setSpecDraftModel={props.setSpecDraftModel}
           specDraftNMax={props.specDraftNMax}
           setSpecDraftNMax={props.setSpecDraftNMax}
           specDraftNMin={props.specDraftNMin}

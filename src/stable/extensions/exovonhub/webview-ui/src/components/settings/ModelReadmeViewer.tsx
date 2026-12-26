@@ -59,7 +59,7 @@ const MARKDOWN_COMPONENTS = {
     />
   ),
   details: ({ node, ...props }: any) => (
-    <details className="my-3 p-3 bg-zinc-950/60 rounded-xl border border-white/10 text-sm text-zinc-200" {...props} />
+    <details className="my-3 p-3 bg-white/[0.03] rounded-lg border border-white/[0.07] text-sm text-zinc-200" {...props} />
   ),
   summary: ({ node, ...props }: any) => (
     <summary className="cursor-pointer font-semibold text-zinc-100 hover:text-white select-none py-1" {...props} />
@@ -67,7 +67,7 @@ const MARKDOWN_COMPONENTS = {
   code: ({ node, className, children, ...props }: any) => {
     const match = /language-(\w+)/.exec(className || '');
     return match ? (
-      <div className="my-3 rounded-xl overflow-hidden bg-zinc-950 border border-white/10">
+      <div className="my-3 rounded-lg overflow-hidden bg-white/[0.03] border border-white/[0.07]">
         <pre className="p-3.5 text-[13px] font-mono text-zinc-200 overflow-x-auto custom-scrollbar leading-relaxed">
           <code className={className} {...props}>{children}</code>
         </pre>

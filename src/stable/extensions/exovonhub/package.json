@@ -7,7 +7,7 @@
   "displayName": "Astrolabe",
   "publisher": "exovon",
   "description": "",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "engines": {
     "vscode": "^1.89.0"
   },
@@ -130,6 +130,11 @@
         "icon": "$(zap)"
       },
       {
+        "command": "exovon.toggleTelemetryTray",
+        "title": "Live Speed & Prefill Telemetry",
+        "icon": "$(zap)"
+      },
+      {
         "command": "exovon.acceptFileDiff",
         "title": "Accept",
         "icon": "$(check)"
@@ -212,7 +217,7 @@
           "group": "navigation@2"
         },
         {
-          "command": "exovon.toggleAutoMode",
+          "command": "exovon.toggleTelemetryTray",
           "when": "view == exovonhub.sidebar",
           "group": "navigation@3"
         },
@@ -305,6 +310,56 @@
           "type": "boolean",
           "default": false,
           "description": "If enabled, the agent will execute all file writes and command lines autonomously in a speculative shadow workspace (.exovon-shadow) without asking for individual approvals, presenting a clean visual diff upon completion."
+        },
+        "exovonhub.enableSubAgents": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow the main agent to spawn isolated sub-agents via spawnSubAgent. Disable on low-RAM or weak hardware to save memory and compute."
+        },
+        "exovonhub.maxSubAgents": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 8,
+          "description": "Maximum number of sub-agents allowed per agent session (0-8)."
+        },
+        "exovonhub.systemConstitution": {
+          "type": "string",
+          "default": "",
+          "description": "Global custom instructions the Astrolabe agent follows across all workspaces."
+        },
+        "exovonhub.taskCompletionSounds": {
+          "type": "boolean",
+          "default": true,
+          "description": "Play a subtle sound when the agent finishes executing a run."
+        },
+        "exovonhub.desktopNotifications": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show an IDE notification when an agent task finishes."
+        },
+        "exovonhub.verboseThinkingLogs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display detailed background reasoning logs in the chat timeline."
+        },
+        "exovonhub.chatTheme": {
+          "type": "string",
+          "default": "glass",
+          "enum": ["glass", "obsidian", "native"],
+          "description": "Astrolabe chat and settings surface theme."
+        },
+        "exovonhub.codeBlockFontSize": {
+          "type": "integer",
+          "default": 13,
+          "minimum": 10,
+          "maximum": 18,
+          "description": "Font size in pixels for code blocks and terminal snippets in Astrolabe."
+        },
+        "exovonhub.microAnimations": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable subtle rolling transitions and sweep animations in Astrolabe."
         },
         "exovonhub.searchProvider": {
           "type": "string",

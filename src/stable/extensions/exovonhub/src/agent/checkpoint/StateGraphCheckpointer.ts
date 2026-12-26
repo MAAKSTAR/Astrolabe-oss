@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { WorkspaceSnapshotter, FileSnapshotManifest } from './WorkspaceSnapshotter';
+import { sanitizeMessagesForCheckpoint } from './checkpointSanitizer';
 
 export type GraphNodeType = 
   | 'init' 
@@ -50,6 +51,9 @@ export class StateGraphCheckpointer {
     lastUpdated: Date.now(),
     threads: {}
   };
+  private saveTimer: NodeJS.Timeout | null = null;
+  private saveChain: Promise<void> = Promise.resolve();
+  private saveDirty = false;
 
   constructor(workspaceRoot: string, storageDir?: string) {
     this.workspaceRoot = workspaceRoot;
@@ -79,16 +83,39 @@ export class StateGraphCheckpointer {
     }
   }
 
-  private saveSessions() {
-    try {
-      if (!fs.existsSync(this.checkpointDir)) {
-        fs.mkdirSync(this.checkpointDir, { recursive: true });
-      }
-      this.sessions.lastUpdated = Date.now();
-      fs.writeFileSync(this.sessionsFile, JSON.stringify(this.sessions, null, 2), 'utf-8');
-    } catch (e) {
-      console.error('[StateGraphCheckpointer] Failed to save sessions:', e);
+  private scheduleSaveSessions() {
+    this.sessions.lastUpdated = Date.now();
+    this.saveDirty = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.flush();
+    }, 150);
+    if (typeof this.saveTimer.unref === 'function') {
+      this.saveTimer.unref();
     }
+  }
+
+  /** Flushes any pending checkpoint writes compactly & asynchronously without stalling the event loop. */
+  public flush(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (!this.saveDirty) return this.saveChain;
+    this.saveDirty = false;
+    const payload = JSON.stringify(this.sessions);
+    this.saveChain = this.saveChain
+      .then(async () => {
+        await fs.promises.mkdir(this.checkpointDir, { recursive: true });
+        const tmpPath = `${this.sessionsFile}.tmp`;
+        await fs.promises.writeFile(tmpPath, payload, 'utf-8');
+        await fs.promises.rename(tmpPath, this.sessionsFile);
+      })
+      .catch((e) => {
+        console.error('[StateGraphCheckpointer] Failed to save sessions:', e);
+      });
+    return this.saveChain;
   }
 
   /**
@@ -138,8 +165,8 @@ export class StateGraphCheckpointer {
       }
     }
 
-    // Clone messages safely (strip non-serializable elements)
-    const sanitizedMessages = JSON.parse(JSON.stringify(messages || []));
+    // Clone messages safely while stripping base64 image payloads and capping oversized tool outputs
+    const sanitizedMessages = sanitizeMessagesForCheckpoint(messages);
 
     const checkpoint: StateGraphCheckpoint = {
       id: chkId,
@@ -162,7 +189,7 @@ export class StateGraphCheckpointer {
     thread.checkpoints.push(checkpoint);
     thread.activeCheckpointId = chkId;
 
-    this.saveSessions();
+    this.scheduleSaveSessions();
     return checkpoint;
   }
 
@@ -222,7 +249,8 @@ export class StateGraphCheckpointer {
       this.sessions.threads[activeThreadId].activeCheckpointId = checkpointId;
     }
 
-    this.saveSessions();
+    this.scheduleSaveSessions();
+    await this.flush();
     return {
       success: true,
       restoredCheckpoint: target,
@@ -252,7 +280,7 @@ export class StateGraphCheckpointer {
       checkpoints: [branchedCheckpoint]
     };
 
-    this.saveSessions();
+    this.scheduleSaveSessions();
     return branchedCheckpoint;
   }
 }

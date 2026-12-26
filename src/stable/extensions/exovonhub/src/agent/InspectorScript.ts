@@ -41,7 +41,7 @@ export const INSPECTOR_SCRIPT = `
         activeBadge.style.fontSize = '12px';
         activeBadge.style.fontWeight = 'bold';
         activeBadge.style.boxShadow = '0 4px 12px rgba(168, 85, 247, 0.4)';
-        activeBadge.style.display = 'flex';
+        activeBadge.style.display = window.__exovonInspectorMode === false ? 'none' : 'flex';
         activeBadge.style.alignItems = 'center';
         activeBadge.style.gap = '6px';
         activeBadge.style.pointerEvents = 'none';
@@ -140,7 +140,7 @@ export const INSPECTOR_SCRIPT = `
 
     floatingMenu.appendChild(btnEditor);
 
-    let active = true;
+    let active = window.__exovonInspectorMode !== false;
     let hoveredElement = null;
     let lockedElement = null;
 
@@ -193,7 +193,7 @@ export const INSPECTOR_SCRIPT = `
     }
 
     document.addEventListener('mousemove', (e) => {
-        if (!active || lockedElement) return;
+        if (!active || lockedElement || window.__exovonDriverActing) return;
         const el = getDeepElementFromPoint(e.clientX, e.clientY);
         if (el && el !== overlay && !floatingMenu.contains(el) && el !== hoveredElement) {
             hoveredElement = el;
@@ -231,7 +231,7 @@ export const INSPECTOR_SCRIPT = `
 
     // Double-click for Live Edit
     document.addEventListener('dblclick', (e) => {
-        if (!active || floatingMenu.contains(e.target)) return;
+        if (!active || window.__exovonDriverActing || floatingMenu.contains(e.target)) return;
         e.preventDefault();
         e.stopPropagation();
 
@@ -272,7 +272,7 @@ export const INSPECTOR_SCRIPT = `
     }, { capture: true });
 
     document.addEventListener('click', (e) => {
-        if (!active) return;
+        if (!active || window.__exovonDriverActing) return;
         
         if (floatingMenu.contains(e.target)) {
             // Let menu buttons handle it
@@ -286,7 +286,6 @@ export const INSPECTOR_SCRIPT = `
         e.stopPropagation();
 
         lockedElement = el;
-        const el = lockedElement;
         
         // Show floating menu
         overlay.style.backgroundColor = 'rgba(59, 130, 246, 0.1)';
@@ -375,11 +374,18 @@ export const INSPECTOR_SCRIPT = `
     }
 
     // SSE Bridge for Agent Control
-    const sse = new EventSource('/__exovon_sse');
+    window.__exovonSseActive = true;
+    const sseOrigin = (window.location.origin && window.location.origin !== 'null') ? window.location.origin : '';
+    const sse = new EventSource(sseOrigin + '/__exovon_sse');
     sse.onmessage = (event) => {
         try {
             const msg = JSON.parse(event.data);
-            if (msg.type === 'highlight') {
+            if (msg.type === 'inspectorMode') {
+                active = !!msg.enabled;
+                window.__exovonInspectorMode = active;
+                activeBadge.style.display = active ? 'flex' : 'none';
+                if (!active) hideAll();
+            } else if (msg.type === 'highlight') {
                 const el = document.querySelector(msg.selector);
                 if (el) {
                     const originalOutline = el.style.outline;
@@ -392,6 +398,8 @@ export const INSPECTOR_SCRIPT = `
                     }, 2000);
                     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }
+            } else if (msg.type === 'driverCommand' && typeof window.__exovonDriverCommand === 'function') {
+                window.__exovonDriverCommand(msg);
             }
         } catch (e) {}
     };
@@ -424,6 +432,18 @@ export const INSPECTOR_SCRIPT = `
                     const script = doc.createElement('script');
                     script.textContent = scriptText;
                     doc.body.appendChild(script);
+                }
+                const cursorScriptEl = document.getElementById('exovon-browser-cursor-script');
+                if (cursorScriptEl && cursorScriptEl.textContent) {
+                    const cScript = doc.createElement('script');
+                    cScript.textContent = cursorScriptEl.textContent;
+                    doc.body.appendChild(cScript);
+                }
+                const captureScriptEl = document.getElementById('exovon-browser-capture-script');
+                if (captureScriptEl && captureScriptEl.textContent) {
+                    const capScript = doc.createElement('script');
+                    capScript.textContent = captureScriptEl.textContent;
+                    doc.body.appendChild(capScript);
                 }
             }
         } catch(e) { /* ignore cross-origin */ }

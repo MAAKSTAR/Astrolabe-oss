@@ -69,7 +69,7 @@ const SinglePoolRing: React.FC<PoolRingProps> = ({
     : '--';
 
   return (
-    <div className="flex items-center gap-3 p-3 rounded-xl bg-zinc-950/60 border border-white/10 min-w-0">
+    <div className="flex items-center gap-3 p-3 rounded-lg bg-white/[0.03] border border-white/[0.07] min-w-0">
       <div className="relative w-14 h-14 shrink-0 flex items-center justify-center">
         <svg viewBox="0 0 54 54" className="w-14 h-14 -rotate-90" aria-label={label} role="img">
           <circle

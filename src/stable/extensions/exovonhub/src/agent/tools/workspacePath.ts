@@ -133,15 +133,12 @@ export function resolveSafeWorkspacePath(
   return target;
 }
 
-export function normalizeSearchIncludePattern(
-  includePattern: string | undefined,
-  workspaceRoot: string,
-): string {
-  const raw = String(includePattern || '**/*').trim();
-  if (!raw || raw === '.' || raw === './' || raw === '**/*') return '**/*';
-  if (raw.includes('*')) {
+function normalizeSingleGlobToken(rawToken: string, workspaceRoot: string): string {
+  const token = rawToken.trim();
+  if (!token || token === '.' || token === './' || token === '**/*') return '**/*';
+  if (/[*?[{]/.test(token)) {
     const rootNorm = workspaceRoot ? trimTrailingSlashes(path.resolve(workspaceRoot).replace(/\\/g, '/')) : '';
-    let glob = raw.replace(/\\/g, '/');
+    let glob = token.replace(/\\/g, '/');
     if (rootNorm && glob.startsWith(`${rootNorm}/`)) {
       glob = glob.slice(rootNorm.length + 1);
     } else if (glob.startsWith('/workspace/')) {
@@ -150,8 +147,58 @@ export function normalizeSearchIncludePattern(
     glob = glob.replace(/^\.\//, '').replace(/^\/+/, '');
     return glob || '**/*';
   }
-  const cleanRel = normalizeWorkspaceAgentPath(raw, workspaceRoot);
+  const cleanRel = normalizeWorkspaceAgentPath(token, workspaceRoot);
   if (!cleanRel || cleanRel === '.') return '**/*';
   if (cleanRel.startsWith('/')) return '**/*';
-  return cleanRel.endsWith('/') ? `${cleanRel}**/*` : `${cleanRel}/**/*`;
+  if (cleanRel.endsWith('/')) return `${cleanRel}**/*`;
+
+  if (workspaceRoot) {
+    try {
+      const candidate = path.resolve(workspaceRoot, cleanRel);
+      if (isPathInsideRoot(workspaceRoot, candidate) && fs.existsSync(candidate)) {
+        const stat = fs.statSync(candidate);
+        if (stat.isDirectory()) return `${cleanRel}/**/*`;
+        if (stat.isFile()) return cleanRel;
+      }
+    } catch {
+      // Ignore stat errors and fall back to filename heuristic
+    }
+  }
+
+  const base = path.posix.basename(cleanRel);
+  const hasExtension = /^[^/]+\.[A-Za-z0-9_-]+$/.test(base) && !base.startsWith('.');
+  return hasExtension ? cleanRel : `${cleanRel}/**/*`;
+}
+
+export function splitGlobListOutsideBraces(input: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let braceDepth = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    if (ch === ',' && braceDepth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+export function normalizeSearchIncludePattern(
+  includePattern: string | undefined,
+  workspaceRoot: string,
+): string {
+  const raw = String(includePattern || '**/*').trim();
+  if (!raw || raw === '.' || raw === './' || raw === '**/*') return '**/*';
+  const parts = splitGlobListOutsideBraces(raw);
+  if (parts.length <= 1) {
+    return normalizeSingleGlobToken(raw, workspaceRoot);
+  }
+  const normalized = parts.map((p) => normalizeSingleGlobToken(p, workspaceRoot)).filter(Boolean);
+  return normalized.length > 0 ? normalized.join(',') : '**/*';
 }

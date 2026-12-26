@@ -1,4 +1,5 @@
 import type { Message } from '../types';
+import { serializeMessageForHistory, type HistoryTurnPayload } from './historySerialization';
 
 export interface ContextFileItem {
   name: string;
@@ -6,12 +7,7 @@ export interface ContextFileItem {
   type: string;
 }
 
-export interface HistoryTurnPayload {
-  id: string;
-  sender: 'user' | 'agent';
-  text: string;
-  timestamp: string;
-}
+export type { HistoryTurnPayload };
 
 export interface EffectiveHistoryResult {
   previousMessages: HistoryTurnPayload[];
@@ -255,21 +251,28 @@ export function buildEffectiveHistory(messages: Message[]): EffectiveHistoryResu
   }
 
   const sliceStart = lastMarkerIdx === -1 ? 0 : lastMarkerIdx + 1;
-  const tailMessages = messages.slice(sliceStart).filter(
-    (m) => m.id !== 'welcome' && !m.contextMarkerType && Boolean(m.text && m.text.trim()),
-  );
-
-  for (const m of tailMessages) {
-    previousMessages.push({
-      id: m.id,
-      sender: m.sender,
-      text: m.text,
-      timestamp: m.timestamp,
-    });
+  const rawTail = messages.slice(sliceStart);
+  const serializedTail: HistoryTurnPayload[] = [];
+  for (let i = 0; i < rawTail.length; i++) {
+    const m = rawTail[i];
+    if (!m || m.id === 'welcome' || m.contextMarkerType) continue;
+    // Skip transient empty plan-review cards that were never resolved into content
+    if (m.isPlanReview && !(m.text && m.text.trim())) continue;
+    const nextMsg = rawTail[i + 1];
+    const adjPlanText =
+      nextMsg && nextMsg.sender === 'agent' && /Plan approved|Plan was rejected/i.test(nextMsg.text || '')
+        ? nextMsg.text
+        : undefined;
+    const serialized = serializeMessageForHistory(m, adjPlanText);
+    if (serialized) {
+      serializedTail.push(serialized);
+    }
   }
 
+  previousMessages.push(...serializedTail);
+
   const hasCompactableContent = lastMarkerType === 'compacted'
-    ? tailMessages.length > 0
+    ? serializedTail.length > 0
     : previousMessages.length > 0;
 
   return {
