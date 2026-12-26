@@ -17,7 +17,7 @@ fn main() {
     let Ok(out_dir) = env::var("OUT_DIR") else {
         return;
     };
-    let Some(build_dir) = Path::new(&out_dir).parent().and_then(Path::parent) else {
+    let Some(build_dir) = find_cargo_build_dir(Path::new(&out_dir)) else {
         return;
     };
 
@@ -28,7 +28,7 @@ fn main() {
         env::var_os("TMP").map(PathBuf::from),
     );
 
-    if let Some(cmake_root) = find_llama_cmake_root(build_dir, &cache_bases) {
+    if let Some(cmake_root) = find_llama_cmake_root(&build_dir, &cache_bases) {
         if let Some(httplib_dir) = find_lib_dir(
             &cmake_root.join("build").join("vendor").join("cpp-httplib"),
             "cpp-httplib.lib",
@@ -140,31 +140,56 @@ fn strip_llcb_suffix(path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn find_cargo_build_dir(out_dir: &Path) -> Option<PathBuf> {
+    // Support both legacy `.../build/<pkg>-<hash>/out` and newer `.../build/<pkg>/<hash>/out`
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("build") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    out_dir.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
 fn find_llama_cmake_root(build_dir: &Path, cache_bases: &[PathBuf]) -> Option<PathBuf> {
     let Ok(entries) = fs::read_dir(build_dir) else {
         return None;
     };
 
-    let mut pkg_dirs: Vec<(SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name_str = name.to_str()?;
-            if !name_str.starts_with("llama-cpp-sys-4-") {
-                return None;
+    let mut pkg_dirs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if name_str == "llama-cpp-sys-4" {
+            // Newer Cargo layout: build/llama-cpp-sys-4/<hash>/{out,output}
+            if let Ok(sub_entries) = fs::read_dir(&path) {
+                for sub in sub_entries.filter_map(Result::ok) {
+                    let sub_path = sub.path();
+                    if sub_path.is_dir() {
+                        let modified = sub
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(SystemTime::UNIX_EPOCH);
+                        pkg_dirs.push((modified, sub_path));
+                    }
+                }
             }
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
+        } else if name_str.starts_with("llama-cpp-sys-4-") {
+            // Legacy Cargo layout: build/llama-cpp-sys-4-<hash>/{out,output}
             let modified = entry
                 .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((modified, path))
-        })
-        .collect();
+            pkg_dirs.push((modified, path));
+        }
+    }
 
     pkg_dirs.sort_by(|a, b| b.0.cmp(&a.0));
 
@@ -184,7 +209,27 @@ fn find_llama_cmake_root(build_dir: &Path, cache_bases: &[PathBuf]) -> Option<Pa
         }
     }
 
-    None
+    // Last-resort fallback: newest `llcb/<hash>` containing `build/vendor/cpp-httplib`
+    let mut fallback_roots: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for base in cache_bases {
+        let llcb_dir = base.join("llcb");
+        let Ok(children) = fs::read_dir(&llcb_dir) else {
+            continue;
+        };
+        for child in children.filter_map(Result::ok) {
+            let child_path = child.path();
+            if child_path.join("build").join("vendor").join("cpp-httplib").is_dir() {
+                let modified = child
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                fallback_roots.push((modified, child_path));
+            }
+        }
+    }
+    fallback_roots.sort_by(|a, b| b.0.cmp(&a.0));
+    fallback_roots.into_iter().next().map(|(_, p)| p)
 }
 
 fn find_lib_dir(base_dir: &Path, lib_filename: &str, custom_profile: Option<&str>) -> Option<PathBuf> {
@@ -275,6 +320,42 @@ mod tests {
         fs::write(httplib_dir.join("cpp-httplib.lib"), b"lib").unwrap();
 
         let found_root = find_llama_cmake_root(&build_dir, &[cache_base]).expect("cmake root");
+        assert_eq!(found_root, cache_root);
+
+        let found_lib = find_lib_dir(
+            &found_root.join("build/vendor/cpp-httplib"),
+            "cpp-httplib.lib",
+            None,
+        )
+        .expect("httplib dir");
+        assert_eq!(found_lib, httplib_dir);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_cpp_httplib_in_nested_cargo_build_dir_layout() {
+        let root = temp_root("nested_layout");
+        let build_dir = root.join("target/release/build");
+        let exovon_out = build_dir.join("exovon-daemon/2fb6ac70314c3af0/out");
+        let pkg_dir = build_dir.join("llama-cpp-sys-4/f44b1c37dc7bfb98");
+        let cache_root = root.join("local/llcb/a793fe4e");
+        let httplib_dir = cache_root.join("build/vendor/cpp-httplib/Release");
+
+        fs::create_dir_all(&exovon_out).unwrap();
+        fs::create_dir_all(pkg_dir.join("out")).unwrap();
+        fs::create_dir_all(&httplib_dir).unwrap();
+        fs::write(httplib_dir.join("cpp-httplib.lib"), b"lib").unwrap();
+        fs::write(
+            pkg_dir.join("output"),
+            format!("cargo:rustc-link-search=native={}/lib\n", cache_root.display()),
+        )
+        .unwrap();
+
+        let detected_build_dir = find_cargo_build_dir(&exovon_out).expect("build dir");
+        assert_eq!(detected_build_dir, build_dir);
+
+        let found_root = find_llama_cmake_root(&detected_build_dir, &[]).expect("cmake root");
         assert_eq!(found_root, cache_root);
 
         let found_lib = find_lib_dir(
