@@ -1,10 +1,11 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import { extractFallbackEdges } from './fallbackEdgeExtractor';
 
 // Import the native Rust N-API module lazily
 let parseFileFn: any;
 
-function fallbackParseFile(filePath: string, fileContent: string): { symbols: SymbolNode[], edges: Edge[] } {
+export function fallbackParseFile(filePath: string, fileContent: string): { symbols: SymbolNode[], edges: Edge[] } {
   const symbols: SymbolNode[] = [];
   const seenIds = new Set<string>();
   const lines = fileContent.split('\n');
@@ -53,7 +54,8 @@ function fallbackParseFile(filePath: string, fileContent: string): { symbols: Sy
     }
   }
 
-  return { symbols, edges: [] };
+  const edges = extractFallbackEdges(filePath, lines, symbols);
+  return { symbols, edges };
 }
 
 function getParseFile() {

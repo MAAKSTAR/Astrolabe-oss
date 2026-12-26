@@ -688,7 +688,9 @@ Available tools:
 - applyPatch(relativePath: string, searchBlock: string, replaceBlock: string): Replaces a block of code using fuzzy deterministic matching. Tolerates minor whitespace/indentation drift. Use this instead of line numbers.
 - createFile(relativePath: string, content: string): Creates or overwrites a file inside the active workspace root (pass e.g. "index.html" or "src/index.ts").
 - deleteFile(relativePath: string): Deletes a file.
-- semanticSearch(query: string, includePattern?: string): Search codebase files (returns full semantic AST chunks for TS/JS files).
+- semanticSearch(query: string, includePattern?: string): Search codebase files (returns full semantic AST chunks for TS/JS files plus indexed Brain symbol matches).
+- queryGraph(symbolName: string): Queries the indexed codebase symbol graph for both incoming callers and outgoing dependencies.
+- querySemanticVector(concept: string): Vector similarity search across indexed codebase symbol embeddings.
 - getWorkspaceHash(): Returns the O(1) cryptographic Merkle hash of the workspace to verify state changes.
 - runCommand(command: string): Executes a terminal command (requires user approval).
 - searchWeb(query: string): Searches the internet for information or documentation.
@@ -715,6 +717,10 @@ Examples:
   <call:listDir(relativePath=".")>
 - To search the codebase for keywords or terms:
   <call:semanticSearch(query="Minimanus")>
+- To trace callers and dependencies of a symbol:
+  <call:queryGraph(symbolName="AgentOrchestrator")>
+- To search codebase concepts semantically via embeddings:
+  <call:querySemanticVector(concept="authentication token refresh")>
 - To view entire file contents:
   <call:viewFile(relativePath="src/App.tsx")>
 - To view specific lines of a large file (e.g. lines 400 to 600):
@@ -822,7 +828,9 @@ MANDATORY RULES:
           ? `\n\n<|USER_SYSTEM_CONSTITUTION|>\n${customConstitution}\n</|USER_SYSTEM_CONSTITUTION|>\n`
           : '';
         const activeTasksContext = buildActiveTasksContext(workspaceRoot);
-        fullSystemInstruction = `${systemInstruction}${dateContext}${workspaceEnvContext}${goalContext}${memoryContext}${constitutionContext}${customConstitutionContext}${agentRulesContext}${agentsMdContext}${skillsCatalogContext}${activeTasksContext}`;
+        const brainContextBlock = brainContext ? `\n\n${brainContext}\n` : '';
+        // Append dynamic per-turn brainContext at the end to preserve static KV-cache prefix hits
+        fullSystemInstruction = `${systemInstruction}${dateContext}${workspaceEnvContext}${goalContext}${memoryContext}${constitutionContext}${customConstitutionContext}${agentRulesContext}${agentsMdContext}${skillsCatalogContext}${activeTasksContext}${brainContextBlock}`;
       } else {
         const noWorkspaceAlert = `
 
@@ -2405,6 +2413,20 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 result = await this.fsTools.grepSearch(query, incPattern);
               } else if (toolName === 'semanticSearch') {
                 result = await this.fsTools.semanticSearch(query, incPattern);
+                if (this.brainCoordinator && query && !String(result || '').startsWith('Error')) {
+                  try {
+                    const brainMatches = await this.brainCoordinator.smartSearch(query);
+                    if (brainMatches.length > 0) {
+                      const summary = brainMatches
+                        .slice(0, 6)
+                        .map((m: any) => `- ${m.name} (${m.file_path})`)
+                        .join('\n');
+                      result = `${result}\n\n--- Brain Semantic Graph Matches ---\n${summary}`;
+                    }
+                  } catch {
+                    // Keep fsTools semanticSearch result if brain query fails
+                  }
+                }
               } else if (toolName === 'getWorkspaceHash') {
                 result = await this.fsTools.getWorkspaceHash();
               } else if (toolName === 'searchWeb') {
@@ -3033,7 +3055,18 @@ CRITICAL ENVIRONMENT STATUS: NO WORKSPACE FOLDER IS OPEN IN ASTROLABE.
                 this.onUpdate({ type: 'log', text: `🧠 Querying Brain Graph for callers/dependencies of: "${call.args.symbolName}"`, logType: 'info' });
                 const results = await this.brainCoordinator.impactAnalysis(call.args.symbolName);
                 if (results.length > 0) {
-                  result = JSON.stringify(results.map((r: any) => ({ symbol: r.name, file: r.file_path, content: r.content })), null, 2);
+                  result = JSON.stringify(
+                    results.map((r: any) => ({
+                      symbol: r.name,
+                      relation: r.relation || 'root',
+                      ...(r.edge_type ? { edgeType: r.edge_type } : {}),
+                      depth: r.depth ?? 0,
+                      file: r.file_path,
+                      content: r.content,
+                    })),
+                    null,
+                    2,
+                  );
                 } else {
                   result = `No graph relationships or dependencies found for symbol "${call.args.symbolName}".`;
                 }

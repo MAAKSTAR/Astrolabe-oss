@@ -5,6 +5,14 @@ import * as fs from 'fs';
 import os from 'os';
 import * as crypto from 'crypto';
 import { GraphIndexer } from './GraphIndexer';
+import {
+  extractCandidateSymbols,
+  formatBrainContextCard,
+  normalizeWorkspaceRelPath,
+  resolveEdgeTargetId,
+  toScopedSymbolId,
+  type BrainImpactResult,
+} from './brainGraphHelpers';
 import { IBrainCoordinator, GovernorStatus } from '../types/shared';
 
 let DatabaseConstructor: any = null;
@@ -1013,34 +1021,36 @@ export class BrainCoordinator implements IBrainCoordinator {
       for (let i = 0; i < filesToProcess.length; i += CHUNK_SIZE) {
         const chunk = filesToProcess.slice(i, i + CHUNK_SIZE);
         const chunkItems: any[] = [];
+        const chunkFileEdges: Array<{ relPath: string; edges: any[] }> = [];
         const chunkFilesMeta: any[] = [];
 
         for (const file of chunk) {
           try {
             if (!rootUri) continue;
+            const normRelPath = normalizeWorkspaceRelPath(file.relPath, workspaceRoot);
             const absPath = vscode.Uri.joinPath(rootUri, file.relPath).fsPath;
             const stat = await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
-            chunkFilesMeta.push({ relPath: file.relPath, mtime: stat.mtime, size: stat.size });
+            chunkFilesMeta.push({ relPath: normRelPath, mtime: stat.mtime, size: stat.size });
 
             const { symbols, edges } = await GraphIndexer.parseFile(absPath, file.content);
+            chunkFileEdges.push({ relPath: normRelPath, edges: edges || [] });
             await new Promise(r => setTimeout(r, 2));
 
             const lines = file.content.split('\n');
             for (const sym of symbols) {
-              const scopedId = workspaceRoot ? `${workspaceRoot}::${sym.id}` : sym.id;
+              const scopedId = toScopedSymbolId(sym.id, workspaceRoot);
               const rowId = fnv1a32(scopedId);
               const content = lines.slice(sym.lineStart - 1, sym.lineEnd).join('\n');
               const embedding = this.hasVecTable && this.isWorkerReady && this.workers.length > 0 && chunkItems.length < 40
                 ? await this.getEmbedding(content)
                 : null;
-              const relativeSymPath = vscode.workspace.asRelativePath(sym.filePath, false);
+              const relativeSymPath = normalizeWorkspaceRelPath(sym.filePath || normRelPath, workspaceRoot);
               chunkItems.push({
                 file,
                 sym: { ...sym, id: scopedId, filePath: relativeSymPath },
                 rowId,
                 content,
                 embedding,
-                edges,
               });
             }
           } catch (e) {
@@ -1048,23 +1058,33 @@ export class BrainCoordinator implements IBrainCoordinator {
           }
         }
 
+        // Seed name -> scoped ID map with existing workspace symbols so cross-chunk calls resolve
         const nameToId = new Map<string, string>();
+        try {
+          const existingRows = workspaceRoot
+            ? (this.db.prepare('SELECT name, id FROM symbols WHERE workspace_path = ?').all(workspaceRoot) as Array<{ name: string; id: string }>)
+            : (this.db.prepare('SELECT name, id FROM symbols').all() as Array<{ name: string; id: string }>);
+          for (const row of existingRows) {
+            if (row.name && row.id) nameToId.set(row.name, row.id);
+          }
+        } catch (e) {}
         for (const item of chunkItems) {
           nameToId.set(item.sym.name, item.sym.id);
         }
 
         const transaction = this.db.transaction(() => {
           for (const file of chunk) {
+            const normRelPath = normalizeWorkspaceRelPath(file.relPath, workspaceRoot);
             if (this.hasVecTable) {
-              const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(file.relPath, workspaceRoot) as any[];
+              const oldSymbols = this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(normRelPath, workspaceRoot) as any[];
               for (const oldSym of oldSymbols) {
                 if (oldSym.hash_id) {
                   try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
                 }
               }
             }
-            this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
-            this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(file.relPath, workspaceRoot);
+            this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(normRelPath, workspaceRoot);
+            this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(normRelPath, workspaceRoot);
           }
 
           for (const meta of chunkFilesMeta) {
@@ -1076,18 +1096,14 @@ export class BrainCoordinator implements IBrainCoordinator {
             if (this.hasVecTable && insertVec && item.embedding) {
               try { insertVec.run(item.rowId, new Float32Array(item.embedding).buffer); } catch (e) {}
             }
-            for (const edge of item.edges) {
-              let targetId = edge.targetId;
-              if (targetId.startsWith('unresolved:')) {
-                const targetName = targetId.split(':')[1];
-                if (nameToId.has(targetName)) {
-                  targetId = nameToId.get(targetName)!;
-                }
-              }
-              const rootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
-              const relSourceId = edge.sourceId.replace(rootPath + path.sep, '');
-              const relTargetId = targetId.replace(rootPath + path.sep, '');
-              insertEdge.run(relSourceId, relTargetId, edge.relationType, item.sym.filePath, workspaceRoot);
+          }
+
+          // Insert each file's edges once with canonical scoped IDs matching symbols.id
+          for (const fileEdges of chunkFileEdges) {
+            for (const edge of fileEdges.edges) {
+              const scopedSourceId = toScopedSymbolId(edge.sourceId, workspaceRoot);
+              const scopedTargetId = resolveEdgeTargetId(edge.targetId, nameToId, workspaceRoot);
+              insertEdge.run(scopedSourceId, scopedTargetId, edge.relationType, fileEdges.relPath, workspaceRoot);
             }
           }
         });
@@ -1116,135 +1132,238 @@ export class BrainCoordinator implements IBrainCoordinator {
 
   // --- PHASE 4: BRAIN QUERY API ---
 
-  public async impactAnalysis(entityName: string): Promise<any[]> {
-     // Traverses the graph to find entities impacted by the target entity (max depth 3, capped at 200 items)
-     const results: any[] = [];
-     try {
-       let currentNodes = this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE name = ? LIMIT 10').all(entityName) as any[];
-       const visited = new Set<string>();
-       
-       for (let depth = 0; depth < 3; depth++) {
-          if (currentNodes.length === 0 || results.length >= 200) { break; }
-          const nextNodes = [];
-          
-          for (const node of currentNodes) {
-             if (visited.has(node.id) || results.length >= 200) { continue; }
-             visited.add(node.id);
-             results.push(node);
-             
-             // Yield to event loop to keep UI smooth (Phase 2)
-             await new Promise(r => setImmediate(r));
-             
-             // Find who calls this node
-             const callers = this.db.prepare(`
-               SELECT s.id, s.name, s.file_path, s.content 
-               FROM edges e
-               JOIN symbols s ON e.source_id = s.id
-               WHERE e.target_id = ?
-             `).all(node.id) as any[];
-             
-             nextNodes.push(...callers);
-          }
-          currentNodes = nextNodes;
-       }
-     } catch (e) {
-       console.error('Impact analysis error:', e);
-     }
-     return results;
+  private getActiveWorkspaceRoot(explicitRoot?: string): string {
+    if (explicitRoot !== undefined) return explicitRoot;
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
   }
 
-  public async smartSearch(userQuery: string): Promise<any[]> {
-    const results: any[] = [];
+  public async impactAnalysis(
+    entityName: string,
+    options?: {
+      workspaceRoot?: string;
+      direction?: 'both' | 'callers' | 'dependencies';
+      maxDepth?: number;
+      maxResults?: number;
+    },
+  ): Promise<BrainImpactResult[]> {
+    // Traverses incoming callers AND outgoing dependencies within the active workspace
+    const results: BrainImpactResult[] = [];
+    const workspaceRoot = this.getActiveWorkspaceRoot(options?.workspaceRoot);
+    const direction = options?.direction ?? 'both';
+    const maxDepth = options?.maxDepth ?? 3;
+    const maxResults = options?.maxResults ?? 200;
+
     try {
-       // 1. Exact match fallback
-       const words = userQuery.split(/[\W_]+/).filter(w => w.length > 3);
-       if (words.length > 0) {
-          const placeholders = words.map(() => 'name LIKE ?').join(' OR ');
-          const likeArgs = words.map(w => `%${w}%`);
-          const graphSymbols = this.db.prepare(`SELECT id, name, content, file_path FROM symbols WHERE ${placeholders} LIMIT 5`).all(...likeArgs) as any[];
-          results.push(...graphSymbols);
-       }
-       
-       // 2. Semantic hybrid
-       if (this.hasVecTable) {
-         const embedding = await this.getEmbedding(userQuery);
-         if (embedding) {
-           const search = this.db.prepare(`
-             SELECT v.rowid, v.distance, s.id, s.content, s.name, s.file_path
-             FROM vec_symbols v
-             JOIN symbols s ON v.rowid = s.hash_id
-             WHERE v.embedding MATCH ?
-             ORDER BY v.distance
-             LIMIT 10
-           `).all(new Float32Array(embedding).buffer) as any[];
-           
-           for (const res of search) {
-              if (!results.find(r => r.id === res.id)) {
-                 results.push(res);
+      const rootRows = workspaceRoot
+        ? (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE name = ? AND workspace_path = ? LIMIT 10').all(entityName, workspaceRoot) as any[])
+        : (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE name = ? LIMIT 10').all(entityName) as any[]);
+
+      const visited = new Set<string>();
+      const queue: Array<{ node: any; relation: 'root' | 'caller' | 'dependency'; edgeType?: string; depth: number }> =
+        rootRows.map((node) => ({ node, relation: 'root' as const, depth: 0 }));
+
+      while (queue.length > 0 && results.length < maxResults) {
+        const current = queue.shift()!;
+        const { node, relation, edgeType, depth } = current;
+        if (!node?.id || visited.has(node.id)) continue;
+        visited.add(node.id);
+        results.push({
+          id: node.id,
+          name: node.name,
+          file_path: node.file_path,
+          content: node.content || '',
+          relation,
+          ...(edgeType ? { edge_type: edgeType } : {}),
+          depth,
+        });
+
+        if (depth >= maxDepth || results.length >= maxResults) continue;
+        await new Promise((r) => setImmediate(r));
+
+        // Incoming callers (also match legacy unresolved:<name> edges in this workspace)
+        if (direction === 'both' || direction === 'callers') {
+          const unresolvedTarget = `unresolved:${node.name}`;
+          const callers = workspaceRoot
+            ? (this.db.prepare(`
+                SELECT s.id, s.name, s.file_path, s.content, e.relation_type AS edge_type
+                FROM edges e
+                JOIN symbols s ON e.source_id = s.id AND s.workspace_path = e.workspace_path
+                WHERE e.workspace_path = ?
+                  AND (e.target_id = ? OR e.target_id = ?)
+                LIMIT 50
+              `).all(workspaceRoot, node.id, unresolvedTarget) as any[])
+            : (this.db.prepare(`
+                SELECT s.id, s.name, s.file_path, s.content, e.relation_type AS edge_type
+                FROM edges e
+                JOIN symbols s ON e.source_id = s.id
+                WHERE (e.target_id = ? OR e.target_id = ?)
+                LIMIT 50
+              `).all(node.id, unresolvedTarget) as any[]);
+          for (const c of callers) {
+            if (!visited.has(c.id)) {
+              queue.push({ node: c, relation: 'caller', edgeType: c.edge_type, depth: depth + 1 });
+            }
+          }
+        }
+
+        // Outgoing dependencies (both resolved symbol IDs and unresolved:<name> references)
+        if (direction === 'both' || direction === 'dependencies') {
+          const outEdges = workspaceRoot
+            ? (this.db.prepare(`
+                SELECT target_id, relation_type
+                FROM edges
+                WHERE workspace_path = ? AND source_id = ?
+                LIMIT 50
+              `).all(workspaceRoot, node.id) as Array<{ target_id: string; relation_type: string }>)
+            : (this.db.prepare(`
+                SELECT target_id, relation_type
+                FROM edges
+                WHERE source_id = ?
+                LIMIT 50
+              `).all(node.id) as Array<{ target_id: string; relation_type: string }>);
+
+          for (const edge of outEdges) {
+            if (edge.target_id.startsWith('unresolved:')) {
+              const targetName = edge.target_id.slice('unresolved:'.length);
+              if (!targetName) continue;
+              const matches = workspaceRoot
+                ? (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE name = ? AND workspace_path = ? LIMIT 3').all(targetName, workspaceRoot) as any[])
+                : (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE name = ? LIMIT 3').all(targetName) as any[]);
+              for (const dep of matches) {
+                if (!visited.has(dep.id)) {
+                  queue.push({ node: dep, relation: 'dependency', edgeType: edge.relation_type, depth: depth + 1 });
+                }
               }
-           }
-         }
-       }
+            } else {
+              const dep = workspaceRoot
+                ? (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE id = ? AND workspace_path = ? LIMIT 1').get(edge.target_id, workspaceRoot) as any)
+                : (this.db.prepare('SELECT id, name, file_path, content FROM symbols WHERE id = ? LIMIT 1').get(edge.target_id) as any);
+              if (dep && !visited.has(dep.id)) {
+                queue.push({ node: dep, relation: 'dependency', edgeType: edge.relation_type, depth: depth + 1 });
+              }
+            }
+          }
+        }
+      }
     } catch (e) {
-       console.error('Smart search error:', e);
+      console.error('Impact analysis error:', e);
+    }
+    return results;
+  }
+
+  public async smartSearch(userQuery: string, explicitWorkspaceRoot?: string): Promise<any[]> {
+    const results: any[] = [];
+    const workspaceRoot = this.getActiveWorkspaceRoot(explicitWorkspaceRoot);
+    try {
+      // 1. Exact/substring symbol match scoped to active workspace
+      const words = userQuery.split(/[\W_]+/).filter((w) => w.length > 3);
+      if (words.length > 0) {
+        const placeholders = words.map(() => 'name LIKE ?').join(' OR ');
+        const likeArgs = words.map((w) => `%${w}%`);
+        const graphSymbols = workspaceRoot
+          ? (this.db.prepare(`SELECT id, name, content, file_path FROM symbols WHERE workspace_path = ? AND (${placeholders}) LIMIT 5`).all(workspaceRoot, ...likeArgs) as any[])
+          : (this.db.prepare(`SELECT id, name, content, file_path FROM symbols WHERE ${placeholders} LIMIT 5`).all(...likeArgs) as any[]);
+        results.push(...graphSymbols);
+      }
+
+      // 2. Semantic vector hybrid search scoped to active workspace
+      if (this.hasVecTable) {
+        const embedding = await this.getEmbedding(userQuery);
+        if (embedding) {
+          const search = workspaceRoot
+            ? (this.db.prepare(`
+                SELECT v.rowid, v.distance, s.id, s.content, s.name, s.file_path
+                FROM vec_symbols v
+                JOIN symbols s ON v.rowid = s.hash_id
+                WHERE v.embedding MATCH ? AND s.workspace_path = ?
+                ORDER BY v.distance
+                LIMIT 10
+              `).all(new Float32Array(embedding).buffer, workspaceRoot) as any[])
+            : (this.db.prepare(`
+                SELECT v.rowid, v.distance, s.id, s.content, s.name, s.file_path
+                FROM vec_symbols v
+                JOIN symbols s ON v.rowid = s.hash_id
+                WHERE v.embedding MATCH ?
+                ORDER BY v.distance
+                LIMIT 10
+              `).all(new Float32Array(embedding).buffer) as any[]);
+
+          for (const res of search) {
+            if (!results.find((r) => r.id === res.id)) {
+              results.push(res);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Smart search error:', e);
     }
     return results.slice(0, 10);
   }
 
   public recentChanges(sinceMs: number): any[] {
-     try {
-       const rows = this.db.prepare(`
-         SELECT hash, timestamp, symbol_ids 
-         FROM commits 
-         WHERE branch_name = ? AND timestamp >= datetime('now', ?)
-         ORDER BY timestamp DESC LIMIT 5
-       `).all(this.currentBranch, `-${Math.round(sinceMs/1000)} seconds`) as any[];
-       return rows;
-     } catch(e) {
-       return [];
-     }
+    try {
+      const rows = this.db.prepare(`
+        SELECT hash, timestamp, symbol_ids
+        FROM commits
+        WHERE branch_name = ? AND timestamp >= datetime('now', ?)
+        ORDER BY timestamp DESC LIMIT 5
+      `).all(this.currentBranch, `-${Math.round(sinceMs / 1000)} seconds`) as any[];
+      return rows;
+    } catch (e) {
+      return [];
+    }
   }
 
   public async contextCard(query: string): Promise<string> {
-    // Return cached result if world hasn't changed
     const cached = this.contextCache.get(query);
     if (cached && cached.version === this.worldVersion) {
-       return cached.result;
+      return cached.result;
     }
-    
-    // Generate context
-    const impactPromise = this.impactAnalysis(query);
+
+    const candidates = extractCandidateSymbols(query, 4);
+    const impactPromises = candidates.map((sym) =>
+      this.impactAnalysis(sym, { direction: 'both', maxDepth: 1, maxResults: 6 }),
+    );
     const searchPromise = this.smartSearch(query);
     const recentPromise = this.recentChanges(86400000); // last 24h
-    
-    const [impact, search, recent] = await Promise.all([impactPromise, searchPromise, recentPromise]);
-    
-    const payload: any = {
-       query: query,
-       semanticMatches: search.map((res: any) => ({
-          symbol: res.name,
-          file: res.file_path,
-          contentSnippet: res.content.substring(0, 500) // truncate for token limits
-       })),
-       impactAnalysis: impact.map((i: any) => i.name),
-       recentCommits: recent.map((c: any) => ({
-          hash: c.hash,
-          timestamp: c.timestamp,
-          symbols: c.symbol_ids
-       }))
-    };
-    
-    let context = JSON.stringify(payload, null, 2);
-    
-    // Evict cache if > 50
-    while (this.contextCache.size > 50) {
-       const firstKey = this.contextCache.keys().next().value;
-       if (firstKey !== undefined) { this.contextCache.delete(firstKey); }
+
+    const [impactLists, search, recent] = await Promise.all([
+      Promise.all(impactPromises),
+      searchPromise,
+      recentPromise,
+    ]);
+
+    const seenImpact = new Set<string>();
+    const mergedImpact: Array<{ name: string; file?: string; relation?: string }> = [];
+    for (const list of impactLists) {
+      for (const item of list) {
+        if (seenImpact.has(item.id)) continue;
+        seenImpact.add(item.id);
+        mergedImpact.push({ name: item.name, file: item.file_path, relation: item.relation });
+      }
     }
-    
-    // Save to LRU cache
+
+    const context = formatBrainContextCard({
+      query,
+      semanticMatches: search.map((res: any) => ({
+        symbol: res.name,
+        file: res.file_path,
+        contentSnippet: (res.content || '').substring(0, 300),
+      })),
+      impactAnalysis: mergedImpact,
+      recentCommits: recent.map((c: any) => ({
+        hash: c.hash,
+        timestamp: c.timestamp,
+        symbols: c.symbol_ids,
+      })),
+    });
+
+    while (this.contextCache.size > 50) {
+      const firstKey = this.contextCache.keys().next().value;
+      if (firstKey !== undefined) { this.contextCache.delete(firstKey); }
+    }
     this.contextCache.set(query, { result: context, version: this.worldVersion });
-    
     return context;
   }
 
@@ -1662,9 +1781,7 @@ export class BrainCoordinator implements IBrainCoordinator {
         const absPath = path.join(workspaceRoot, relPath);
 
         if (status === 'D') {
-          // File deleted, remove from DB
-          this.db.prepare('DELETE FROM symbols WHERE file_path = ?').run(relPath);
-          this.db.prepare('DELETE FROM edges WHERE file_path = ?').run(relPath);
+          this.removeFile(relPath);
         } else if (status === 'M' || status === 'A' || status.startsWith('R')) {
           // Modified or Added, re-index
           try {
@@ -1721,41 +1838,83 @@ export class BrainCoordinator implements IBrainCoordinator {
      }
   }
 
-  public removeFile(filePath: string): void {
+  public removeFile(filePath: string, explicitWorkspaceRoot?: string): void {
     try {
+      const workspaceRoot = this.getActiveWorkspaceRoot(explicitWorkspaceRoot);
+      const normPath = normalizeWorkspaceRelPath(filePath, workspaceRoot);
       this.dirtyFiles.delete(filePath);
-      this.db.prepare('DELETE FROM file_hashes WHERE file_path = ?').run(filePath);
-      this.db.prepare('DELETE FROM symbols WHERE file_path = ?').run(filePath);
-      this.db.prepare('DELETE FROM symbol_links WHERE caller_file = ? OR callee_file = ?').run(filePath, filePath);
-      console.log(`[BrainCoordinator] Evicted file from brain: ${filePath}`);
+      this.dirtyFiles.delete(normPath);
+
+      if (this.hasVecTable) {
+        const oldSymbols = workspaceRoot
+          ? (this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ? AND workspace_path = ?').all(normPath, workspaceRoot) as any[])
+          : (this.db.prepare('SELECT hash_id FROM symbols WHERE file_path = ?').all(normPath) as any[]);
+        for (const oldSym of oldSymbols) {
+          if (oldSym.hash_id) {
+            try { this.db.prepare('DELETE FROM vec_symbols WHERE rowid = ?').run(oldSym.hash_id); } catch (e) {}
+          }
+        }
+      }
+
+      if (workspaceRoot) {
+        this.db.prepare('DELETE FROM indexed_files WHERE relative_path = ? AND workspace_path = ?').run(normPath, workspaceRoot);
+        this.db.prepare('DELETE FROM symbols WHERE file_path = ? AND workspace_path = ?').run(normPath, workspaceRoot);
+        this.db.prepare('DELETE FROM edges WHERE file_path = ? AND workspace_path = ?').run(normPath, workspaceRoot);
+      } else {
+        this.db.prepare('DELETE FROM indexed_files WHERE relative_path = ?').run(normPath);
+        this.db.prepare('DELETE FROM symbols WHERE file_path = ?').run(normPath);
+        this.db.prepare('DELETE FROM edges WHERE file_path = ?').run(normPath);
+      }
+      this.worldVersion++;
+      console.log(`[BrainCoordinator] Evicted file from brain: ${normPath}`);
     } catch (e) {
       console.error('[BrainCoordinator] Failed to remove file from brain:', e);
     }
   }
 
-  public renameFile(oldPath: string, newPath: string): void {
+  public renameFile(oldPath: string, newPath: string, explicitWorkspaceRoot?: string): void {
     try {
+      const workspaceRoot = this.getActiveWorkspaceRoot(explicitWorkspaceRoot);
+      const normOld = normalizeWorkspaceRelPath(oldPath, workspaceRoot);
+      const normNew = normalizeWorkspaceRelPath(newPath, workspaceRoot);
+
       if (this.dirtyFiles.has(oldPath)) {
-        const hash = this.dirtyFiles.get(oldPath) || '';
+        const content = this.dirtyFiles.get(oldPath) || '';
         this.dirtyFiles.delete(oldPath);
-        this.dirtyFiles.set(newPath, hash);
+        this.dirtyFiles.set(normNew, content);
+      } else if (this.dirtyFiles.has(normOld)) {
+        const content = this.dirtyFiles.get(normOld) || '';
+        this.dirtyFiles.delete(normOld);
+        this.dirtyFiles.set(normNew, content);
       }
-      this.db.prepare('UPDATE file_hashes SET file_path = ? WHERE file_path = ?').run(newPath, oldPath);
-      this.db.prepare('UPDATE symbols SET file_path = ? WHERE file_path = ?').run(newPath, oldPath);
-      this.db.prepare('UPDATE symbol_links SET caller_file = ? WHERE caller_file = ?').run(newPath, oldPath);
-      this.db.prepare('UPDATE symbol_links SET callee_file = ? WHERE callee_file = ?').run(newPath, oldPath);
-      console.log(`[BrainCoordinator] Renamed file in brain: ${oldPath} -> ${newPath}`);
+
+      if (workspaceRoot) {
+        this.db.prepare('UPDATE indexed_files SET relative_path = ? WHERE relative_path = ? AND workspace_path = ?').run(normNew, normOld, workspaceRoot);
+        this.db.prepare('UPDATE symbols SET file_path = ? WHERE file_path = ? AND workspace_path = ?').run(normNew, normOld, workspaceRoot);
+        this.db.prepare('UPDATE edges SET file_path = ? WHERE file_path = ? AND workspace_path = ?').run(normNew, normOld, workspaceRoot);
+      } else {
+        this.db.prepare('UPDATE indexed_files SET relative_path = ? WHERE relative_path = ?').run(normNew, normOld);
+        this.db.prepare('UPDATE symbols SET file_path = ? WHERE file_path = ?').run(normNew, normOld);
+        this.db.prepare('UPDATE edges SET file_path = ? WHERE file_path = ?').run(normNew, normOld);
+      }
+      this.worldVersion++;
+      console.log(`[BrainCoordinator] Renamed file in brain: ${normOld} -> ${normNew}`);
     } catch (e) {
       console.error('[BrainCoordinator] Failed to rename file in brain:', e);
     }
   }
 
-  public findR3FCanvasFiles(): string[] {
+  public findR3FCanvasFiles(explicitWorkspaceRoot?: string): string[] {
     try {
-      const rows = this.db.prepare(
-        "SELECT DISTINCT file_path FROM symbols WHERE name LIKE '%Canvas%' OR docstring LIKE '%@react-three/fiber%' OR file_path LIKE '%.tsx'"
-      ).all() as { file_path: string }[];
-      return rows.map(r => r.file_path).filter(f => f.endsWith('.tsx') || f.endsWith('.jsx'));
+      const workspaceRoot = this.getActiveWorkspaceRoot(explicitWorkspaceRoot);
+      const rows = workspaceRoot
+        ? (this.db.prepare(
+            "SELECT DISTINCT file_path FROM symbols WHERE workspace_path = ? AND (name LIKE '%Canvas%' OR content LIKE '%@react-three/fiber%' OR file_path LIKE '%.tsx' OR file_path LIKE '%.jsx')",
+          ).all(workspaceRoot) as { file_path: string }[])
+        : (this.db.prepare(
+            "SELECT DISTINCT file_path FROM symbols WHERE name LIKE '%Canvas%' OR content LIKE '%@react-three/fiber%' OR file_path LIKE '%.tsx' OR file_path LIKE '%.jsx'",
+          ).all() as { file_path: string }[]);
+      return rows.map((r) => r.file_path).filter((f) => f.endsWith('.tsx') || f.endsWith('.jsx'));
     } catch (e) {
       console.error('[BrainCoordinator] Error querying R3F canvas files:', e);
       return [];
